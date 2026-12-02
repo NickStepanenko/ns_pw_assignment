@@ -1,0 +1,42 @@
+:root {
+  --color-text: #17243b;
+  --color-text-secondary: #4b5c75;
+  --color-background: #f5f7fb;
+  --color-primary: #1762c4;
+  --font-family: Arial, Helvetica, sans-serif;
+  --font-size-label: 0.875rem;
+  --font-size-body: 1rem;
+  --font-size-intro: 1.125rem;
+  --font-size-title: clamp(2.25rem, 6vw, 3.5rem);
+  --line-height-body: 1.7;
+  --line-height-title: 1.15;
+  --letter-spacing-label: 0.1em;
+  --letter-spacing-title: -0.04em;
+  --space-xs: 0.75rem;
+  --space-sm: 1rem;
+  --space-md: 1.5rem;
+  --space-lg: 2.5rem;
+  --space-xl: 3rem;
+  --page-max-width: 52rem;
+  --copy-max-width: 40rem;
+  --page-block-padding: clamp(3rem, 12vh, 8rem);
+
+  color-scheme: light;
+  color: var(--color-text);
+  background: var(--color-background);
+  font-family: var(--font-family);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-size: var(--font-size-body);
+}
+
+a {
+  text-underline-offset: 0.2em;
+}

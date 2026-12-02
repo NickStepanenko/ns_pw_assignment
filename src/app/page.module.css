@@ -1,0 +1,41 @@
+.main {
+  width: min(100% - var(--space-xl), var(--page-max-width));
+  margin: 0 auto;
+  padding: var(--page-block-padding) 0;
+}
+
+.eyebrow {
+  margin: 0 0 var(--space-sm);
+  color: var(--color-primary);
+  font-size: var(--font-size-label);
+  font-weight: 700;
+  letter-spacing: var(--letter-spacing-label);
+}
+
+.main h1 {
+  margin: 0 0 var(--space-sm);
+  font-size: var(--font-size-title);
+  letter-spacing: var(--letter-spacing-title);
+  line-height: var(--line-height-title);
+}
+
+.intro {
+  max-width: var(--copy-max-width);
+  margin: 0 0 var(--space-lg);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-intro);
+  line-height: var(--line-height-body);
+}
+
+.tags,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.description {
+  margin: var(--space-md) 0;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
