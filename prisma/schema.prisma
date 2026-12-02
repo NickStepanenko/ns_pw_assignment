@@ -7,5 +7,74 @@ datasource db {
   provider = "postgresql"
 }
 
-// Add your application models here, then run:
-// npm run db:migrate -- --name init
+model VisibilityRun {
+  id            String   @id @default(uuid())
+  brandName     String   @db.VarChar(400)
+  brandUrl      String   @db.VarChar(400)
+  input         Json
+  status        String   @default("queued")
+  analysis      Json?
+  error         String?
+  providerDurations Json @default("{}")
+  batchJobs Json @default("[]")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  responses     ProviderResult[]
+  snapshots     WebsiteSnapshot[]
+  claims        VisibilityClaim[]
+
+  @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt])
+}
+
+model ProviderResult {
+  id          String @id
+  runId       String
+  provider    String
+  prompt      String
+  data        Json
+  run         VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  mentions    ClaimMention[]
+  @@index([runId])
+}
+
+model WebsiteSnapshot {
+  id        String @id @default(uuid())
+  runId     String
+  url       String
+  urlHash   String
+  data      Json
+  fetchedAt DateTime @default(now())
+  run       VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  @@unique([runId, urlHash])
+}
+
+model VisibilityClaim {
+  id        String @id @default(uuid())
+  runId     String
+  text      String
+  data      Json
+  override  String?
+  run       VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  mentions  ClaimMention[]
+  @@index([runId])
+}
+
+// One row per brand, website, citation, prompt and provider claim occurrence.
+model ClaimMention {
+  id          String @id @default(uuid())
+  claimId     String
+  responseId  String
+  brandName   String @db.VarChar(400)
+  brandUrl    String @db.VarChar(400)
+  citedUrl    String @default("")
+  provider    String
+  prompt      String
+  quote       String
+  fingerprint String
+  claim       VisibilityClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  response    ProviderResult @relation(fields: [responseId], references: [id], onDelete: Cascade)
+  @@index([brandName, provider])
+  @@index([claimId])
+  @@unique([claimId, fingerprint])
+}

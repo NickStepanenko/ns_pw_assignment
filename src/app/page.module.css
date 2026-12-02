@@ -1,41 +1,32 @@
-.main {
-  width: min(100% - var(--space-xl), var(--page-max-width));
-  margin: 0 auto;
-  padding: var(--page-block-padding) 0;
+.page {
+  min-height: 100vh;
 }
 
-.eyebrow {
-  margin: 0 0 var(--space-sm);
-  color: var(--color-primary);
-  font-size: var(--font-size-label);
-  font-weight: 700;
-  letter-spacing: var(--letter-spacing-label);
+.container {
+  margin-inline: auto;
 }
 
-.main h1 {
-  margin: 0 0 var(--space-sm);
-  font-size: var(--font-size-title);
-  letter-spacing: var(--letter-spacing-title);
-  line-height: var(--line-height-title);
+.history {
+  width: 100%;
 }
 
-.intro {
-  max-width: var(--copy-max-width);
-  margin: 0 0 var(--space-lg);
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-intro);
-  line-height: var(--line-height-body);
+.historyButton {
+  text-align: left;
+  white-space: normal;
+  height: auto;
+  width: 100%;
 }
 
-.tags,
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-xs);
+.quote {
+  margin: 0;
+  white-space: pre-wrap;
 }
 
-.description {
-  margin: var(--space-md) 0;
-  font-size: var(--font-size-body);
-  line-height: var(--line-height-body);
+.response {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.numeric {
+  font-variant-numeric: tabular-nums;
 }

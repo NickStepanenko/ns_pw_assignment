@@ -1,0 +1,11 @@
+ALTER TABLE "VisibilityRun" ADD COLUMN "batchJobs" JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE "WebsiteSnapshot" ADD COLUMN "urlHash" TEXT;
+UPDATE "WebsiteSnapshot" SET "urlHash" = encode(sha256(convert_to("url", 'UTF8')), 'hex');
+ALTER TABLE "WebsiteSnapshot" ALTER COLUMN "urlHash" SET NOT NULL;
+DROP INDEX "WebsiteSnapshot_runId_url_key";
+CREATE UNIQUE INDEX "WebsiteSnapshot_runId_urlHash_key" ON "WebsiteSnapshot"("runId", "urlHash");
+ALTER TABLE "ClaimMention" ADD COLUMN "fingerprint" TEXT;
+UPDATE "ClaimMention" SET "fingerprint" = encode(sha256(convert_to("responseId" || E'\n' || "citedUrl" || E'\n' || "quote", 'UTF8')), 'hex');
+ALTER TABLE "ClaimMention" ALTER COLUMN "fingerprint" SET NOT NULL;
+DROP INDEX "ClaimMention_claimId_responseId_citedUrl_quote_key";
+CREATE UNIQUE INDEX "ClaimMention_claimId_fingerprint_key" ON "ClaimMention"("claimId", "fingerprint");

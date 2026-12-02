@@ -9,10 +9,7 @@ export async function GET() {
   try {
     await getPrisma().$queryRaw`SELECT 1`;
 
-    return Response.json(
-      { status: "ok", database: "connected" },
-      { headers },
-    );
+    return Response.json({ status: "ok", database: "connected" }, { headers });
   } catch {
     return Response.json(
       { status: "error", database: "unavailable" },
