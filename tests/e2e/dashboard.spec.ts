@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type {
   Claim,
+  Project,
   ProviderCapability,
   RunDetail,
 } from "../../src/features/visibility/types";
@@ -21,6 +22,7 @@ const capabilities: ProviderCapability[] = [
 }));
 const fixture: RunDetail = {
   id: "test-run",
+  projectId: "test-project",
   brandName: "Northstar",
   brandUrl: "https://northstar.example",
   createdAt: "2026-12-02T18:00:00Z",
@@ -134,12 +136,49 @@ const fixture: RunDetail = {
   },
 };
 
-async function mockApi(page: Page, initialRun: RunDetail | null = null) {
+const project: Project = {
+  id: "test-project",
+  description: "",
+  prompts: [],
+  brandName: fixture.brandName,
+  brandUrl: fixture.brandUrl,
+  createdAt: fixture.createdAt,
+  archivedAt: null,
+  runCount: 1,
+};
+
+async function mockApi(
+  page: Page,
+  initialRun: RunDetail | null = null,
+  initialProjects: Project[] = [project],
+) {
   let run = initialRun ? structuredClone(initialRun) : null;
   const submissions: unknown[] = [];
+  let projects = structuredClone(initialProjects);
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+    if (path.endsWith("/schedule"))
+      return route.fulfill({ json: { schedule: null } });
+    if (path === "/api/projects") {
+      if (request.method() === "POST") {
+        const created = { ...project, ...request.postDataJSON(), runCount: 0 };
+        projects = [created, ...projects];
+        return route.fulfill({ status: 201, json: created });
+      }
+      return route.fulfill({ json: { projects } });
+    }
+    if (
+      path === "/api/projects/test-project" ||
+      path === "/api/projects/test-project/restore"
+    ) {
+      if (request.method() === "PATCH")
+        projects[0] = { ...projects[0], ...request.postDataJSON() };
+      else
+        projects[0].archivedAt =
+          request.method() === "DELETE" ? "2026-12-03T17:00:00Z" : null;
+      return route.fulfill({ json: projects[0] });
+    }
     if (path === "/api/providers")
       return route.fulfill({ json: { providers: capabilities } });
     if (path === "/api/runs" && request.method() === "POST") {
@@ -147,6 +186,9 @@ async function mockApi(page: Page, initialRun: RunDetail | null = null) {
       run = {
         ...structuredClone(fixture),
         status: "queued",
+        projectId: request.postDataJSON().projectId,
+        prompts: request.postDataJSON().prompts,
+        providers: request.postDataJSON().providers,
         responses: [],
         snapshots: [],
         analysis: null,
@@ -155,7 +197,16 @@ async function mockApi(page: Page, initialRun: RunDetail | null = null) {
       return route.fulfill({ status: 202, json: { id: run.id } });
     }
     if (path === "/api/runs")
-      return route.fulfill({ json: { runs: run ? [run] : [] } });
+      return route.fulfill({
+        json: {
+          runs:
+            run &&
+            run.projectId ===
+              new URL(request.url()).searchParams.get("projectId")
+              ? [run]
+              : [],
+        },
+      });
     if (path === "/api/claims/claim-1" && request.method() === "PATCH") {
       const body = request.postDataJSON() as { override: Claim["override"] };
       if (run?.analysis) run.analysis.claims[0].override = body.override;
@@ -166,7 +217,7 @@ async function mockApi(page: Page, initialRun: RunDetail | null = null) {
   return submissions;
 }
 
-test("requires brand, URL, providers, and nonempty prompts; add/remove and maximum count", async ({
+test("requires providers and nonempty prompts; add/remove and maximum count", async ({
   page,
 }) => {
   const submissions = await mockApi(page);
@@ -177,8 +228,6 @@ test("requires brand, URL, providers, and nonempty prompts; add/remove and maxim
     exact: true,
   });
   await expect(submit).toBeDisabled();
-  await page.getByLabel("Brand name").fill("Northstar");
-  await page.getByLabel("Brand website").fill("https://northstar.example");
   await page
     .getByLabel("Prompt 1", { exact: true })
     .fill("What does Northstar offer?");
@@ -216,26 +265,24 @@ test("submits one valid run and displays its queued state", async ({
   const submissions = await mockApi(page);
   await page.goto("/");
   await page.getByRole("button", { name: "New run", exact: true }).click();
-  await page.getByLabel("Brand name").fill("Northstar");
-  await page.getByLabel("Brand website").fill("invalid-url");
   await page
     .getByLabel("Prompt 1", { exact: true })
     .fill("What does Northstar offer?");
   await page.getByRole("button", { name: "ChatGPT", exact: true }).click();
   await page.getByRole("button", { name: "Run analysis", exact: true }).click();
-  await expect(
-    page.getByText("Enter a complete HTTP or HTTPS website URL."),
-  ).toBeVisible();
-  expect(submissions).toHaveLength(0);
-  await page.getByLabel("Brand website").fill("https://northstar.example");
-  await page.getByRole("button", { name: "Run analysis", exact: true }).click();
   await expect(page.getByText("Run queued", { exact: true })).toBeVisible();
   await expect(
     page.getByRole("dialog", { name: "New visibility run", exact: true }),
   ).not.toBeVisible();
-  expect(submissions).toHaveLength(1);
+  expect(submissions).toEqual([
+    {
+      projectId: project.id,
+      prompts: ["What does Northstar offer?"],
+      providers: ["chatgpt"],
+    },
+  ]);
   await page.getByRole("button", { name: "New run", exact: true }).click();
-  await expect(page.getByLabel("Brand name", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Brand name", { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Prompt 1", { exact: true })).toHaveValue("");
 });
 
@@ -336,14 +383,19 @@ test("completed runs stay idle until an explicit refresh", async ({ page }) => {
   await page.waitForTimeout(6500);
   expect(requests).toEqual(before);
   await page.getByRole("button", { name: "Refresh run history" }).click();
-  await expect.poll(() => requests.length).toBe(before.length + 3);
-  for (const path of ["/api/providers", "/api/runs", "/api/runs/test-run"])
+  await expect.poll(() => requests.length).toBe(before.length + 4);
+  for (const path of [
+    "/api/projects",
+    "/api/providers",
+    "/api/runs",
+    "/api/runs/test-run",
+  ])
     expect(requests.filter((request) => request === path)).toHaveLength(
       before.filter((request) => request === path).length + 1,
     );
 });
 
-test("active runs refresh results and stop polling after the final status", async ({
+test("active runs refresh results every second and stop polling after the final status", async ({
   page,
 }) => {
   let completed = false;
@@ -359,6 +411,8 @@ test("active runs refresh results and stop polling after the final status", asyn
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
+    if (path === "/api/projects")
+      return route.fulfill({ json: { projects: [project] } });
     if (path === "/api/providers")
       return route.fulfill({ json: { providers: capabilities } });
     const run = completed
@@ -381,7 +435,7 @@ test("active runs refresh results and stop polling after the final status", asyn
   completed = true;
   await expect(
     page.getByText("Final analysis received automatically.", { exact: true }),
-  ).toBeVisible({ timeout: 10000 });
+  ).toBeVisible({ timeout: 3000 });
   expect(
     requests.filter((path) => path === "/api/runs").length,
   ).toBeGreaterThan(historyRequests);
@@ -402,6 +456,8 @@ test("history tracks an unselected active run without reloading completed detail
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
+    if (path === "/api/projects")
+      return route.fulfill({ json: { projects: [project] } });
     if (path === "/api/providers")
       return route.fulfill({ json: { providers: capabilities } });
     if (path === "/api/runs")
@@ -459,6 +515,8 @@ test("run selection fetches only its detail and ignores a late previous response
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
+    if (path === "/api/projects")
+      return route.fulfill({ json: { projects: [project] } });
     if (path === "/api/providers")
       return route.fulfill({ json: { providers: capabilities } });
     if (path === "/api/runs")
@@ -605,10 +663,6 @@ test("new-run modal preserves drafts and guards submission until a failed reques
     exact: true,
   });
   await expect(dialog).toBeVisible();
-  await dialog.getByLabel("Brand name", { exact: true }).fill("Draft brand");
-  await dialog
-    .getByLabel("Brand website", { exact: true })
-    .fill("https://draft.example");
   await dialog
     .getByLabel("Prompt 1", { exact: true })
     .fill("Describe this brand.");
@@ -616,9 +670,7 @@ test("new-run modal preserves drafts and guards submission until a failed reques
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(dialog).not.toBeVisible();
   await page.getByRole("button", { name: "New run", exact: true }).click();
-  await expect(dialog.getByLabel("Brand name", { exact: true })).toHaveValue(
-    "Draft brand",
-  );
+  await expect(dialog.getByLabel("Brand name", { exact: true })).toHaveCount(0);
   await expect(dialog.getByLabel("Prompt 1", { exact: true })).toHaveValue(
     "Describe this brand.",
   );
@@ -646,9 +698,7 @@ test("new-run modal preserves drafts and guards submission until a failed reques
   await expect(dialog.getByRole("alert")).toContainText(
     "The run could not be saved. Please try again.",
   );
-  await expect(dialog.getByLabel("Brand name", { exact: true })).toHaveValue(
-    "Draft brand",
-  );
+  await expect(dialog.getByLabel("Brand name", { exact: true })).toHaveCount(0);
   await expect(
     dialog.getByRole("button", { name: "Run analysis", exact: true }),
   ).toBeEnabled();
@@ -657,4 +707,380 @@ test("new-run modal preserves drafts and guards submission until a failed reques
     .click();
   await expect.poll(() => posts).toBe(2);
   await expect(dialog).not.toBeVisible();
+});
+
+test("creates a project with validated brand details before allowing a run", async ({
+  page,
+}) => {
+  const submissions = await mockApi(page, null, []);
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "New run", exact: true }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "New project", exact: true });
+  await dialog.getByLabel("Brand name", { exact: true }).fill("Northstar");
+  await dialog.getByLabel("Brand website", { exact: true }).fill("invalid-url");
+  await dialog
+    .getByRole("button", { name: "Create project", exact: true })
+    .click();
+  await expect(
+    dialog.getByText(
+      "Enter a complete HTTP or HTTPS website URL without credentials.",
+    ),
+  ).toBeVisible();
+  await dialog
+    .getByLabel("Brand website", { exact: true })
+    .fill("https://northstar.example");
+  await dialog
+    .getByRole("button", { name: "Create project", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Projects", exact: true }),
+  ).toContainText("Northstar");
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  const runDialog = page.getByRole("dialog", {
+    name: "New visibility run",
+    exact: true,
+  });
+  await expect(runDialog).toContainText("Project: Northstar");
+  await expect(runDialog.getByLabel("Brand name", { exact: true })).toHaveCount(
+    0,
+  );
+  await runDialog
+    .getByLabel("Prompt 1", { exact: true })
+    .fill("Describe the pricing.");
+  await runDialog.getByRole("button", { name: "Claude", exact: true }).click();
+  await runDialog
+    .getByRole("button", { name: "Run analysis", exact: true })
+    .click();
+  await expect
+    .poll(() => submissions)
+    .toEqual([
+      {
+        projectId: project.id,
+        prompts: ["Describe the pricing."],
+        providers: ["claude"],
+      },
+    ]);
+});
+
+test("archives and restores a project while retaining its run history", async ({
+  page,
+}) => {
+  await mockApi(page, fixture);
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Archive project", exact: true })
+    .click();
+  await expect(
+    page.getByText(
+      "Its runs and analysis history will remain available. You can restore it later.",
+    ),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Restore project", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "New run", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    page.getByText(fixture.analysis!.summary, { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Restore project", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "New run", exact: true }),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("button", { name: "Archive project", exact: true }),
+  ).toBeVisible();
+});
+
+test("project prompts seed new runs while custom prompts remain a run-only draft", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const defaults = [
+    "Compare Northstar features.",
+    "Describe Northstar pricing.",
+  ];
+  const saved = {
+    ...project,
+    description: "Monthly competitor monitoring",
+    prompts: defaults,
+  };
+  const submissions = await mockApi(page, fixture, [saved]);
+  await page.goto("/");
+  await expect(
+    page.getByRole("region", { name: "Projects", exact: true }),
+  ).toContainText(saved.description);
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "New visibility run",
+    exact: true,
+  });
+  await expect(
+    dialog.getByRole("radio", { name: "Use project prompts", exact: true }),
+  ).toBeChecked();
+  await expect(dialog.getByText(defaults[0], { exact: true })).toBeVisible();
+  await expect(dialog.getByText(defaults[1], { exact: true })).toBeVisible();
+  await dialog.screenshot({
+    path: "/private/tmp/ns-pw-project-prompts-run-desktop.png",
+    animations: "disabled",
+  });
+  await dialog
+    .getByRole("radio", { name: "Customize for this run", exact: true })
+    .check();
+  await expect(dialog.getByLabel("Prompt 1", { exact: true })).toHaveValue(
+    defaults[0],
+  );
+  await dialog
+    .getByLabel("Prompt 1", { exact: true })
+    .fill("A one-off pricing question.");
+  await dialog.getByRole("button", { name: "Claude", exact: true }).click();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  await expect(dialog.getByLabel("Prompt 1", { exact: true })).toHaveValue(
+    "A one-off pricing question.",
+  );
+  await dialog
+    .getByRole("button", { name: "Run analysis", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  await expect
+    .poll(() => submissions)
+    .toEqual([
+      {
+        projectId: project.id,
+        prompts: ["A one-off pricing question.", defaults[1]],
+        providers: ["claude"],
+      },
+    ]);
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  await expect(
+    dialog.getByRole("radio", { name: "Use project prompts", exact: true }),
+  ).toBeChecked();
+  await expect(dialog.getByText(defaults[0], { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Gemini", exact: true }).click();
+  await dialog
+    .getByRole("button", { name: "Run analysis", exact: true })
+    .click();
+  await expect.poll(() => submissions.length).toBe(2);
+  expect(submissions[1]).toEqual({
+    projectId: project.id,
+    prompts: defaults,
+    providers: ["gemini"],
+  });
+});
+
+test("editing project defaults updates future runs and descriptions without changing saved run prompts", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await mockApi(page, fixture, [
+    { ...project, prompts: ["Old default prompt."] },
+  ]);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Edit project", exact: true }).click();
+  const editor = page.getByRole("dialog", {
+    name: "Edit project",
+    exact: true,
+  });
+  await expect(editor.getByLabel("Brand name", { exact: true })).toBeDisabled();
+  await editor
+    .getByLabel("Description", { exact: true })
+    .fill("Tracks product claims every week.");
+  await editor
+    .getByLabel("Prompt 1", { exact: true })
+    .fill("Compare Northstar integrations.");
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-project-edit-desktop.png",
+    animations: "disabled",
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() =>
+      editor.evaluate((element) => element.scrollWidth <= element.clientWidth),
+    )
+    .toBe(true);
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-project-edit-mobile.png",
+    animations: "disabled",
+  });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await editor
+    .getByRole("button", { name: "Save project", exact: true })
+    .click();
+  await expect(editor).not.toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Projects", exact: true }),
+  ).toContainText("Tracks product claims every week.");
+  await expect(
+    page.getByRole("complementary", { name: "Run details", exact: true }),
+  ).toContainText(fixture.prompts[0]);
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "New visibility run",
+    exact: true,
+  });
+  await expect(
+    dialog.getByText("Compare Northstar integrations.", { exact: true }),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page
+    .getByRole("combobox", { name: "Select project", exact: true })
+    .click();
+  await expect(
+    page
+      .locator(".ant-select-dropdown")
+      .getByText("Tracks product claims every week.", { exact: true }),
+  ).toBeVisible();
+});
+
+test("switching projects replaces a cancelled custom draft with that project's defaults", async ({
+  page,
+}) => {
+  const second = {
+    ...project,
+    id: "second-project",
+    brandName: "Second brand",
+    brandUrl: "https://second.example",
+    prompts: ["Question for the second brand."],
+  };
+  await mockApi(page, fixture, [
+    { ...project, prompts: ["Question for Northstar."] },
+    second,
+  ]);
+  await page.goto("/");
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "New visibility run",
+    exact: true,
+  });
+  await dialog
+    .getByRole("radio", { name: "Customize for this run", exact: true })
+    .check();
+  await dialog
+    .getByLabel("Prompt 1", { exact: true })
+    .fill("Only for Northstar.");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page
+    .getByRole("combobox", { name: "Select project", exact: true })
+    .click();
+  await page.getByRole("option", { name: /Second brand/ }).click();
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  await expect(
+    dialog.getByRole("radio", { name: "Use project prompts", exact: true }),
+  ).toBeChecked();
+  await expect(
+    dialog.getByText(second.prompts[0], { exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("Only for Northstar.", { exact: true }),
+  ).toHaveCount(0);
+});
+
+test("project selection scopes run requests and ignores a late previous project's history", async ({
+  page,
+}) => {
+  const secondProject = {
+    ...project,
+    id: "second-project",
+    brandName: "Second brand",
+    brandUrl: "https://second.example",
+  };
+  const thirdProject = {
+    ...project,
+    id: "third-project",
+    brandName: "Third brand",
+    brandUrl: "https://third.example",
+  };
+  let releaseSecond = () => {};
+  const pendingSecond = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let secondDelivered = false;
+  const historyRequests: string[] = [];
+  const otherRun = (target: Project): RunDetail => ({
+    ...structuredClone(fixture),
+    id: `${target.id}-run`,
+    projectId: target.id,
+    brandName: target.brandName,
+    brandUrl: target.brandUrl,
+  });
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/projects")
+      return route.fulfill({
+        json: { projects: [project, secondProject, thirdProject] },
+      });
+    if (url.pathname === "/api/providers")
+      return route.fulfill({ json: { providers: capabilities } });
+    if (url.pathname === "/api/runs") {
+      const projectId = url.searchParams.get("projectId")!;
+      historyRequests.push(projectId);
+      if (projectId === secondProject.id) {
+        await pendingSecond;
+        await route.fulfill({ json: { runs: [otherRun(secondProject)] } });
+        secondDelivered = true;
+        return;
+      }
+      return route.fulfill({
+        json: {
+          runs: [
+            projectId === thirdProject.id ? otherRun(thirdProject) : fixture,
+          ],
+        },
+      });
+    }
+    return route.fulfill({
+      json: url.pathname.includes(thirdProject.id)
+        ? otherRun(thirdProject)
+        : fixture,
+    });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("combobox", { name: "Select project", exact: true })
+    .click();
+  await page
+    .getByText("Second brand · second.example", { exact: true })
+    .last()
+    .click();
+  await expect
+    .poll(() => historyRequests.includes(secondProject.id))
+    .toBe(true);
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByRole("combobox", { name: "Select project", exact: true })
+    .click();
+  await page
+    .getByText("Third brand · third.example", { exact: true })
+    .last()
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Third brand", exact: true }),
+  ).toBeVisible();
+  releaseSecond();
+  await expect.poll(() => secondDelivered).toBe(true);
+  await expect(
+    page.getByRole("heading", { name: "Third brand", exact: true }),
+  ).toBeVisible();
+  expect(historyRequests).toEqual([
+    project.id,
+    secondProject.id,
+    thirdProject.id,
+  ]);
 });

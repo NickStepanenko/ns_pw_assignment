@@ -2,8 +2,10 @@
 
 A single-page Next.js application that runs independent brand research prompts across
 ChatGPT, Claude, Gemini and Perplexity, captures cited pages on the brand website,
-and analyses factual claims against verbatim brand-page evidence. Runs, responses, snapshots, claims, claim
-mentions and review overrides are stored in PostgreSQL.
+and analyses factual claims against verbatim brand-page evidence. Projects own the
+brand name, website, description, prompt defaults and run history. Projects,
+schedules, runs, responses, snapshots, claims, brand mentions, analysis executions
+and review overrides are stored in PostgreSQL.
 
 ## Run locally
 
@@ -23,10 +25,10 @@ and a persistent Docker volume. `npm run db:down` stops it without deleting data
 For production, run `npm run build` then `npm start` in a persistent Node.js process.
 Serverless-only deployments need a separately hosted `npm run worker` process.
 
-The dashboard loads on opening and after user actions. While any known run is
-queued or running, it refreshes history every five seconds and refreshes the
+The dashboard loads on opening and after user actions. While a run or analysis
+execution in the selected project is queued or running, it refreshes history every second and refreshes the
 selected run if it is active, including its final result. Refreshing stops when
-all runs reach a terminal status. Provider configuration is never polled.
+all work in that project reaches a terminal status. Provider configuration is never polled.
 Use **Refresh** for an explicit reload; selecting a saved run loads its details.
 On desktop, run context lives in the left sidebar and results in the wider right
 column. Run notices expand to show ignored references and incomplete extraction.
@@ -37,6 +39,85 @@ descriptions are retained without automatically loading external assets.
 
 This is a local, single-user application. Add authentication and authorization before
 making the application available to other users or exposing it publicly.
+
+## Projects and analysis comparisons
+
+1. Choose **New project** and enter its brand name, website, optional description
+   and default prompts. Descriptions appear in the project list. **Edit project**
+   updates its description and prompt list; project defaults can contain up to
+   ten prompts or be left empty.
+2. **New run** proposes **Use project prompts**. Choose **Customize for this run**
+   to edit that run's list without changing the saved defaults, then select its
+   providers. Runs require 1–10 nonempty prompts and retain copies of their prompts
+   and brand details. Later project edits never change saved runs.
+3. Use **Archive project** to remove a project from the active group without
+   deleting its runs or analysis history. Archived projects remain selectable and
+   readable; **Restore project** enables new runs and analyses again.
+4. Open a run's **Analysis history** tab to compare saved executions. New runs
+   include one level of internal links by default. Clear **Include one level of
+   internal links**, then choose **Analyse saved responses** to create a comparison
+   using direct pages only. Toggle it back on for another execution with links.
+5. Choose **View results** on an execution to inspect its own claims, outcomes and
+   captured pages. Expand the execution row for model, input/output tokens, website
+   fetching time, claim-analysis time and per-step diagnostics.
+
+Each project supports one schedule. Choose **Set schedule** to select daily,
+weekly or monthly recurrence, local time, timezone and AI providers, then enable
+it. Weekly schedules select a weekday; monthly schedules select a day number,
+using the month's last day when that number does not exist. Daylight-saving gaps
+shift the time forward by the gap; repeated clock times run once. Scheduled runs
+use the project's current saved prompts, including later project edits, and make
+billable provider and analysis requests.
+
+Use **Pause** or **Resume** to control automatic runs. Archiving a project or
+clearing its default prompts pauses its schedule; restoring the project or adding
+prompts leaves it paused until explicitly resumed. After downtime, the worker
+queues at most one overdue run per project and moves to the next future slot.
+A due slot is skipped if that project already has a queued/running run or analysis.
+The schedule panel shows the next run and the last skip reason.
+
+Projects also have regional context: market (country/territory), response language,
+currency and regional timezone. With no explicit project region, new manual and
+scheduled runs use suggested defaults for a recognized schedule timezone (for
+example, `Europe/Amsterdam` suggests Netherlands, `nl-NL` and EUR). UTC, fixed
+offsets and unmapped zones have no inferred market. **Edit project → Set explicit
+project region** overrides these suggestions; **Use timezone defaults** prefills
+the editable fields. Changing the schedule's timezone never overwrites an explicit
+project region. Scheduling timezone still determines when the run starts.
+
+The project card and new-run modal preview the effective context. Each run saves
+its own region snapshot, so later settings changes cannot relabel old responses.
+All providers receive regional instructions; OpenAI and Claude also receive country
+and timezone search hints, and Perplexity receives country and supported language
+hints. Gemini uses the shared instructions, including in native batch requests.
+Regional instructions ask for local offers and transparent currency, VAT/tax,
+billing-period and date qualifications, without inventing or silently converting
+prices. They guide model/search behavior; they do not relocate the API server or
+guarantee local prices. Website requests send the saved language preference, but
+IP-based localization and cookies can still affect returned content. Use a suitable
+regional brand URL where available; same-origin fetching restrictions still apply.
+Extraction and review retain the saved market context and are instructed not to
+treat unlike-market prices as contradictions merely because their amounts differ.
+
+Scheduling runs inside the existing database worker. Keep the app/worker running
+and the host machine awake; the browser tab can be closed. The local setup does
+not install an OS service or deploy a cloud scheduler.
+
+Reanalysis reuses the saved provider answers; it does not rerun their original
+prompts. It fetches website pages again and makes new, billable analysis-model
+requests. Website content and model output can change between executions, so
+comparisons are not controlled experiments. Each execution retains its settings,
+captured pages, analysis, usage, timings and errors. The displayed analysis time
+includes page collection and claim analysis, excluding original provider requests.
+Individual extraction calls and evidence-review batches can overlap, so their
+times should not be added to estimate wall-clock execution time. Execution details
+record each review batch's candidate count, duration, usage and any failure.
+
+The database migration groups existing runs into projects by their stored brand
+name and website and preserves their saved analysis as historical executions.
+Project prompt defaults are initialized from each project's latest run without
+changing that run or its history. Timings and step details that were never recorded
+remain unavailable.
 
 ## Credentials and model routes
 
@@ -95,9 +176,9 @@ and [429 troubleshooting](https://docs.cloud.google.com/gemini-enterprise-agent-
 
 ## Execution and batches
 
-The API validates brand name and website (maximum 400 characters), 1–10 nonempty
-prompts (maximum 6,000 characters each), and at least one provider before creating
-a queued run. A worker atomically claims it. Providers run concurrently; online
+The project API validates brand name and website (maximum 400 characters). Run
+creation requires an active project, 1–10 nonempty prompts (maximum 6,000 characters
+each), and at least one provider. A worker atomically claims the queued run. Providers run concurrently; online
 requests within each provider are sequential and have independent prompt context.
 Each response is saved as it finishes, including individual failures.
 
@@ -123,7 +204,12 @@ and the provider console before manually retrying an interrupted batch.
   available, while page URLs are deduplicated. Sources can include retrieved results
   that were not explicitly cited in the answer; source metadata is not page evidence.
 - The brand website, provider source URLs and inline Markdown links with the exact
-  same origin form one deduplicated snapshot set per run. Origin includes scheme,
+  same origin form the deduplicated direct-page seed set for each analysis. When
+  enabled, internal links from successfully fetched seed pages are fetched in one
+  additional pass. Links on those additional pages remain metadata and are never
+  followed. Seeds have priority within the shared 20-page budget; duplicate child
+  URLs are fetched once and retain their originating seed URLs. Snapshot depth
+  distinguishes direct pages from one-level internal links. Origin includes scheme,
   hostname and port: subdomains, `www` variants and HTTP/HTTPS variants are separate
   origins. Third-party source mappings remain visible as ignored metadata but never
   enter page fetching or evidence analysis. Raw AI response text stays intact.
@@ -131,11 +217,17 @@ and the provider console before manually retrying an interrupted batch.
   expandable source list. External, unknown or ambiguous markers remain text.
   Older responses without saved mappings are identified explicitly; their original
   marker-to-URL associations cannot be reliably reconstructed from marker text.
+- Every answer also has deterministic brand-mention counts and original text
+  offsets. Brand names match literally, case-insensitively and with word boundaries;
+  whitespace may vary. Website mentions match full URLs on the configured origin
+  or its exact bare hostname. Names inside URLs, domains and email addresses are
+  not counted again as name mentions. These are textual matches, not semantic
+  entity recognition; prompts and source-list metadata do not create mentions.
 - Cheerio extracts title, description, H1–H3, readable text, JSON-LD, canonical URL,
   Open Graph metadata, product/service text, internal links and robots directives.
 - Requests reject private/reserved IPs, block redirects outside the brand origin,
   recheck allowed redirects, and pin the validated
-  DNS result. Limits: 20 fetched pages/run, 1.5 MB HTML/page, 20,000 text characters,
+  DNS result. Limits: 20 fetched pages/analysis, 1.5 MB HTML/page, 20,000 text characters,
   12 seconds/request and four redirects. JavaScript-only pages are not rendered.
   Fetch failures and truncation remain visible. Websites are not repeatedly fetched
   for each prompt in the same run.
@@ -158,7 +250,17 @@ and the provider console before manually retrying an interrupted batch.
   unscored. A positively reviewed factual assertion with no website evidence remains
   inconclusive, including when its evidence-review entry is omitted. Eligibility
   establishes checkability, not truth. This uses one extraction call per response
-  (at most two concurrently) plus a joint review call, all included in analysis usage.
+  (at most two concurrently) plus review batches of at most ten candidates, with
+  at most two review requests running concurrently. All calls are included in
+  analysis usage. Each request has a 180-second timeout. If a batch fails, other
+  completed batches are retained; only its unreviewed candidates remain unscored.
+- Extraction requests use a 16,000-token output budget and low reasoning effort.
+  The budget includes both reasoning and structured output, so it is larger than
+  the provider answer being analysed. Extraction asks for concise criteria and
+  the shortest verbatim supporting quotations. Length-limited results are never
+  treated as complete, even if they contain parseable JSON. Analysis diagnostics
+  retain text-output and reasoning-token counts when the provider supplies them;
+  both are already included in output-token totals and cost estimates.
 - Extraction is bounded to 24,000 characters and 40 claims per response. Evidence
   review covers up to 160 claims, shared fairly across responses. Limits and
   extraction failures are reported through per-response coverage; zero extracted
@@ -170,9 +272,17 @@ and the provider console before manually retrying an interrupted batch.
   differences resolve back to an original substring; paraphrases are rejected.
   Invalid references are retained as diagnostics with their reason, URL, quote,
   claim and provider where available. Older runs may have only a discarded count.
-- The analysis groups semantically equivalent, atomic factual claims. Scores count
-  provider response mentions, not the number of supporting citations. Equivalent
-  claims are grouped by the model; exact duplicates are also consolidated in code.
+- Only claims with identical normalized assertion text can share an evidence
+  group. Differently worded assertions retain their own evidence, including
+  provider-specific quantities, scope and qualifiers. Evidence groups that combine
+  different assertions are rejected rather than transferring one source's verdict
+  to another. Exact duplicate assertions are consolidated in code.
+- Claims retain outcomes and verdicts per provider as well as an overall result.
+  Provider rollups show outcome/verdict counts and preserve each source's evidence.
+  Conflicts take precedence over inconclusive results in the outcome rollup;
+  differing claim verdicts produce a Mixed rollup. Providers with no claims or
+  incomplete analysis have no aggregate verdict. Older claims without separate
+  source assessments fall back to their saved claim evidence.
 - Supports = 100%, Contradicts = 60%, Mixed = 30%, Nothing relevant = 0%, as specified.
   Supporting and contradicting evidence together produce Mixed/Conflicting.
   The provider accuracy score is the mention-weighted mean. The confirmed-mention
@@ -183,7 +293,9 @@ and the provider console before manually retrying an interrupted batch.
   on another page of the same brand origin and warrants human review. An AI claim
   alone cannot establish that the website is wrong. Missing citations never imply falsehood.
   Verbatim checking proves a quotation exists, not that a website or model is correct.
-- Usage includes provider and all analysis-phase tokens. Provider durations exclude
+- Run totals combine provider usage with the selected analysis execution's tokens.
+  Analysis history lists token usage and wall-clock time separately for each
+  execution, including the extraction and evidence-review phases. Provider durations exclude
   analysis. Known models use the dated price catalog in `pricing.ts`; per-million
   input/output/cache USD settings override catalog rates, including batch settings.
   Missing token counts or unknown model prices remain unavailable rather than zero.
@@ -191,6 +303,15 @@ and the provider console before manually retrying an interrupted batch.
   about missing cache/location details are visible in cost tooltips. These estimates
   omit search/tool fees and infrastructure costs unless a provider explicitly reports
   an inclusive cost; they are not a billing statement.
+- Expand an analysis-history execution to see separate extraction and evidence-review
+  cost summaries, descriptions of their inputs and outputs, and per-request token
+  usage and estimated USD charges. Review sends the website excerpts with every
+  batch, so additional page content can affect the cost of each review request.
+  Stage totals include known charges for failed requests; incomplete costs show a
+  known subtotal and a missing-cost count. Missing or legacy step records never
+  imply free analysis. Stage elapsed time accounts for overlapping requests, and
+  running executions show only finished requests. Viewing this breakdown uses saved
+  records without rerunning the models or repricing historical estimates.
 
 ## Data and architecture
 
@@ -199,11 +320,15 @@ scoring, input validation, persistence, execution and UI components. `src/theme`
 is the shared Ant Design theme. Route handlers contain request validation and
 transport concerns; application logic lives in the feature modules.
 
-Prisma models: `VisibilityRun`, `ProviderResult`, `WebsiteSnapshot`, `VisibilityClaim`,
-and `ClaimMention`. The mention table includes brand name, brand URL, cited URL,
+Prisma models: `VisibilityProject`, `VisibilityRun`, `AnalysisExecution`,
+`ProviderResult`, `WebsiteSnapshot`, `VisibilityClaim`, and `ClaimMention`.
+The claim-mention table includes brand name, brand URL, cited URL,
 prompt, provider and quoted response text. Hash indexes accommodate long URLs and
 quotes. Snapshots and original provider outputs are JSON; claims and occurrences
-have independent rows so review overrides persist reliably.
+have independent rows so review overrides persist reliably. Analysis executions
+retain the request configuration, captured page data, result, usage, durations and
+per-step errors; historical claims and review overrides remain linked to their
+execution. Archiving changes project availability without deleting these records.
 
 ## Validation
 

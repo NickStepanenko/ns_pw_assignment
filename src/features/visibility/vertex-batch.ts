@@ -173,10 +173,16 @@ export function createVertexBatchProvider(
               : [],
           )
           .join("\n");
+        const systemParts = entry.options.prompt.flatMap((message) =>
+          message.role === "system" ? [{ text: message.content }] : [],
+        );
         inputs.set(entry.id, { prompt, consumed: false });
         return JSON.stringify({
           request: {
             contents: [{ role: "user", parts: [{ text: prompt }] }],
+            ...(systemParts.length
+              ? { systemInstruction: { parts: systemParts } }
+              : {}),
             generationConfig: {
               maxOutputTokens: entry.options.maxOutputTokens ?? 4096,
             },

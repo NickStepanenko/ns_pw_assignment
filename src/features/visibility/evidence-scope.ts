@@ -44,6 +44,28 @@ export function resolveClaimEvidence(claim: Claim, brandUrl: string): Claim {
           : "Nothing relevant";
   return {
     ...claim,
+    providerAssessments: claim.providerAssessments
+      ?.filter((assessment) =>
+        claim.mentions.some(
+          (mention) => mention.provider === assessment.provider,
+        ),
+      )
+      .map((assessment) => {
+        const scoped = resolveClaimEvidence(
+          {
+            ...claim,
+            providerAssessments: undefined,
+            evidence: assessment.evidence,
+          },
+          brandUrl,
+        );
+        return {
+          ...assessment,
+          evidence: scoped.evidence,
+          verdict: scoped.verdict,
+          outcome: scoped.outcome,
+        };
+      }),
     mentions: claim.mentions.map((mention) => ({
       ...mention,
       citedUrl:
@@ -85,7 +107,12 @@ export function scopeStoredAnalysis(
   const hadExternalEvidence =
     hadExternalSnapshots ||
     analysis.claims.some((claim) =>
-      claim.evidence.some((item) => !isBrandUrl(item.url, brandUrl)),
+      [
+        ...claim.evidence,
+        ...(claim.providerAssessments ?? []).flatMap(
+          (assessment) => assessment.evidence,
+        ),
+      ].some((item) => !isBrandUrl(item.url, brandUrl)),
     ) ||
     analysis.recommendations.some((recommendation) =>
       recommendation.evidenceUrls.some((url) => !isBrandUrl(url, brandUrl)),

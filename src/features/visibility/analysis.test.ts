@@ -2,13 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MockLanguageModelV4 } from "ai/test";
 import { analyseRun, verifyAnalysis } from "./analysis";
-import { getClaimScore, getProviderScores } from "./scoring";
+import {
+  getClaimScore,
+  getProviderAssessments,
+  getProviderScores,
+} from "./scoring";
 import {
   collectSnapshots,
   extractSnapshot,
   isPublicAddress,
 } from "./snapshots";
-import type { Analysis, Claim, ProviderResponse, RunInput } from "./types";
+import type {
+  Analysis,
+  AnalysisStep,
+  Claim,
+  ProviderResponse,
+  RunInput,
+} from "./types";
 import { normalizePageUrl } from "./website-urls";
 import { scopeStoredAnalysis } from "./evidence-scope";
 import { claimScope } from "./claim-scope";
@@ -236,6 +246,7 @@ test("provider scores weight repeated mentions and overrides without counting du
     text: "Acme ships worldwide",
     verdict: "Contradicts",
     outcome: "Conflicting",
+    providerAssessments: undefined,
     mentions: [
       { ...confirmed.mentions[0], quote: "Acme ships worldwide." },
       {
@@ -309,7 +320,9 @@ function generation(output: unknown) {
     warnings: [],
   };
 }
-function analysisModel(answer?: (prompt: ModelPrompt) => unknown) {
+function analysisModel(
+  answer?: (prompt: ModelPrompt) => unknown | Promise<unknown>,
+) {
   return new MockLanguageModelV4({
     doGenerate: async (options) => {
       const message = options.prompt.find((item) => item.role === "user");
@@ -317,7 +330,7 @@ function analysisModel(answer?: (prompt: ModelPrompt) => unknown) {
       assert.ok(text && text.type === "text");
       const prompt = JSON.parse(text.text) as ModelPrompt;
       const output = answer
-        ? answer(prompt)
+        ? await answer(prompt)
         : prompt.response
           ? {
               claims: [
@@ -392,6 +405,186 @@ test("analysis independently extracts response claims before reviewing website e
     ),
   );
   assert.equal(result.responseCoverage?.[0].status, "extracted");
+});
+
+test("extraction and review retain saved regional context without treating it as website evidence", async () => {
+  const region = {
+    countryCode: "NL",
+    language: "en-NL",
+    currency: "EUR",
+    timeZone: "Europe/Amsterdam",
+  };
+  const model = analysisModel();
+  await analyseRun({ ...input, region }, [response], [snapshot], async () => ({
+    model,
+    modelId: "mock-analysis",
+  }));
+  assert.equal(model.doGenerateCalls.length, 2);
+  for (const call of model.doGenerateCalls) {
+    const user = call.prompt.find((message) => message.role === "user");
+    const content = user?.content.find((part) => part.type === "text");
+    assert.ok(content?.type === "text");
+    assert.deepEqual(JSON.parse(content.text).regionalContext, region);
+    const system = call.prompt.find((message) => message.role === "system");
+    assert.ok(system);
+    assert.match(system.content, /Never invent missing qualifiers/);
+    assert.match(system.content, /does not by itself contradict a claim/);
+    assert.match(
+      system.content,
+      /inconclusive when comparable evidence is unavailable/,
+    );
+  }
+});
+
+test("claim extraction leaves room for structured facts and reasoning without reducing evidence-review reasoning", async () => {
+  const valid = analysisModel();
+  const model = new MockLanguageModelV4({
+    doGenerate: async (options) => {
+      const generated = await valid.doGenerate(options);
+      const isExtraction = valid.doGenerateCalls.length === 1;
+      if (!isExtraction) return generated;
+      // Reproduce a response whose JSON plus reasoning cannot fit the old
+      // 8,000-token cap, even though its source answer is short.
+      if ((options.maxOutputTokens ?? 0) < 9000)
+        return {
+          ...generated,
+          content: [{ type: "text" as const, text: '{"claims":[' }],
+          finishReason: {
+            unified: "length" as const,
+            raw: "max_output_tokens",
+          },
+          usage: {
+            inputTokens: generated.usage.inputTokens,
+            outputTokens: { total: 8000, text: 2000, reasoning: 6000 },
+          },
+        };
+      return {
+        ...generated,
+        usage: {
+          inputTokens: generated.usage.inputTokens,
+          outputTokens: { total: 9000, text: 3000, reasoning: 6000 },
+        },
+      };
+    },
+  });
+  const events: AnalysisStep[] = [];
+  const result = await analyseRun(
+    input,
+    [response],
+    [snapshot],
+    async () => ({ model, modelId: "gpt-5-mini" }),
+    (event) => events.push(event),
+  );
+  assert.equal(result.error, null);
+  assert.equal(result.claims.length, 1);
+  assert.equal(result.claims[0].outcome, "Confirmed");
+  assert.equal(result.responseCoverage?.[0].status, "extracted");
+  assert.equal(model.doGenerateCalls.length, 2);
+  assert.equal(model.doGenerateCalls[0].maxOutputTokens, 16000);
+  assert.equal(model.doGenerateCalls[0].reasoning, "low");
+  assert.equal(model.doGenerateCalls[1].reasoning, undefined);
+  assert.equal(events[0].usage.outputTokens, 9000);
+  assert.equal(result.usage.outputTokens, 9020);
+  assert.equal(result.usage.totalTokens, 9104);
+});
+
+test("output-limited extraction remains incomplete even with empty or complete-looking JSON and is not retried", async () => {
+  for (const shape of ["partial", "empty", "complete"] as const) {
+    const valid = analysisModel();
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        const generated = await valid.doGenerate(options);
+        return {
+          ...generated,
+          content:
+            shape === "complete"
+              ? generated.content
+              : shape === "empty"
+                ? []
+                : [
+                    {
+                      type: "text" as const,
+                      text: '{"claims":[{"text":"secret-sensitive-provider-body',
+                    },
+                  ],
+          finishReason: {
+            unified: "length" as const,
+            raw: "max_output_tokens",
+          },
+          usage: {
+            inputTokens: generated.usage.inputTokens,
+            outputTokens: {
+              total: 16000,
+              text: shape === "empty" ? 0 : 4000,
+              reasoning: shape === "empty" ? 16000 : 12000,
+            },
+          },
+        };
+      },
+    });
+    const events: AnalysisStep[] = [];
+    const result = await analyseRun(
+      input,
+      [response],
+      [snapshot],
+      async () => ({ model, modelId: "gpt-5-mini" }),
+      (event) => events.push(event),
+    );
+    assert.deepEqual(result.claims, [], shape);
+    assert.equal(result.responseCoverage?.[0].status, "incomplete", shape);
+    assert.match(
+      result.responseCoverage?.[0].reason ?? "",
+      /output limit/,
+      shape,
+    );
+    assert.equal(model.doGenerateCalls.length, 1, shape);
+    assert.equal(events.length, 1, shape);
+    assert.equal(events[0].status, "failed", shape);
+    assert.match(events[0].error ?? "", /output limit/, shape);
+    assert.equal(events[0].usage.outputTokens, 16000, shape);
+    assert.equal(result.usage.outputTokens, 16000, shape);
+    assert.equal(result.usage.totalTokens, 16042, shape);
+    assert.ok(
+      !JSON.stringify({ result, events }).includes("secret-sensitive"),
+      shape,
+    );
+  }
+});
+
+test("an output-limited evidence review cannot publish a complete-looking partial assessment", async () => {
+  const valid = analysisModel();
+  const model = new MockLanguageModelV4({
+    doGenerate: async (options) => {
+      const generated = await valid.doGenerate(options);
+      if (valid.doGenerateCalls.length === 1) return generated;
+      return {
+        ...generated,
+        finishReason: { unified: "length" as const, raw: "max_output_tokens" },
+        usage: {
+          inputTokens: generated.usage.inputTokens,
+          outputTokens: { total: 16000, text: 12000, reasoning: 4000 },
+        },
+      };
+    },
+  });
+  const events: AnalysisStep[] = [];
+  const result = await analyseRun(
+    input,
+    [response],
+    [snapshot],
+    async () => ({ model, modelId: "gpt-5-mini" }),
+    (event) => events.push(event),
+  );
+  assert.deepEqual(result.claims, []);
+  assert.equal(result.summary, "");
+  assert.equal(result.responseCoverage?.[0].status, "incomplete");
+  assert.equal(model.doGenerateCalls.length, 2);
+  assert.equal(events[0].status, "succeeded");
+  assert.equal(events[1].status, "failed");
+  assert.match(events[1].error ?? "", /output limit/);
+  assert.equal(events[1].usage.outputTokens, 16000);
+  assert.equal(result.usage.outputTokens, 16020);
+  assert.equal(result.usage.totalTokens, 16104);
 });
 
 test("analysis provider failure leaves a clear partial-result error", async () => {
@@ -1436,8 +1629,295 @@ test("candidates outside the bounded eligibility review remain incomplete and un
         coverage.status === "incomplete" && coverage.claimCount === 32,
     ),
   );
-  assert.equal(model.doGenerateCalls.length, 6);
+  assert.equal(model.doGenerateCalls.length, 21);
   assert.match(result.error ?? "", /160 candidates/);
+});
+
+test("evidence review bounds batch size and concurrency while reviewing every candidate", async () => {
+  const facts = Array.from(
+    { length: 25 },
+    (_, index) => `Acme product ${index} costs $20.`,
+  );
+  const reviewedIds: string[] = [];
+  const batchSizes: number[] = [];
+  const events: AnalysisStep[] = [];
+  let active = 0;
+  let maximumActive = 0;
+  const model = analysisModel(async (prompt) => {
+    if (prompt.response)
+      return {
+        claims: facts.map((text) => ({ text, quote: text, citedUrl: null })),
+      };
+    const claims = prompt.suppliedData!.claims;
+    batchSizes.push(claims.length);
+    reviewedIds.push(...claims.map((claim) => claim.id));
+    active++;
+    maximumActive = Math.max(maximumActive, active);
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    active--;
+    return {
+      summary: "The captured response contains checkable product prices.",
+      recommendations: [],
+      claims: claims.map((claim) => ({
+        sourceClaimIds: [claim.id],
+        evidence: [],
+        needsUpdateUrls: [],
+      })),
+    };
+  });
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: facts.join("\n") }],
+    [],
+    async () => ({ model, modelId: "mock-analysis" }),
+    (step) => events.push(step),
+  );
+  assert.deepEqual(batchSizes, [10, 10, 5]);
+  assert.equal(maximumActive, 2);
+  assert.equal(reviewedIds.length, facts.length);
+  assert.equal(new Set(reviewedIds).size, facts.length);
+  assert.deepEqual(
+    new Set(result.claims.map((claim) => claim.text)),
+    new Set(facts),
+  );
+  assert.equal(result.error, null);
+  assert.equal(result.responseCoverage?.[0].status, "extracted");
+  assert.equal(result.responseCoverage?.[0].claimCount, facts.length);
+  const reviews = events
+    .filter((step) => step.stage === "evidence-review")
+    .sort((left, right) => left.batchIndex! - right.batchIndex!);
+  assert.deepEqual(
+    reviews.map((step) => [step.batchIndex, step.batchCount, step.claimCount]),
+    [
+      [1, 3, 10],
+      [2, 3, 10],
+      [3, 3, 5],
+    ],
+  );
+  assert.ok(reviews.every((step) => step.status === "succeeded"));
+  assert.equal(
+    events.reduce((total, step) => total + step.usage.totalTokens!, 0),
+    result.usage.totalTokens,
+  );
+});
+
+test("a timed-out review batch preserves other batches and records an explicit incomplete result", async () => {
+  const facts = Array.from(
+    { length: 21 },
+    (_, index) => `Acme product ${index} costs $20.`,
+  );
+  const events: AnalysisStep[] = [];
+  const model = analysisModel((prompt) => {
+    if (prompt.response)
+      return {
+        claims: facts.map((text) => ({ text, quote: text, citedUrl: null })),
+      };
+    const claims = prompt.suppliedData!.claims;
+    if (claims.some((claim) => claim.text === facts[10]))
+      throw new DOMException("secret-sensitive-timeout-body", "TimeoutError");
+    return {
+      summary: "Some quoted product prices were independently reviewed.",
+      recommendations: [],
+      claims: claims.map((claim) => ({
+        sourceClaimIds: [claim.id],
+        evidence: [],
+        needsUpdateUrls: [],
+      })),
+    };
+  });
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: facts.join("\n") }],
+    [],
+    async () => ({ model, modelId: "mock-analysis" }),
+    (step) => events.push(step),
+  );
+  assert.deepEqual(
+    new Set(result.claims.map((claim) => claim.text)),
+    new Set([...facts.slice(0, 10), facts[20]]),
+  );
+  assert.equal(result.responseCoverage?.[0].status, "incomplete");
+  assert.equal(result.responseCoverage?.[0].claimCount, 11);
+  assert.equal(
+    result.ignoredReferences?.filter((item) => item.kind === "claim").length,
+    10,
+  );
+  const reviews = events.filter((step) => step.stage === "evidence-review");
+  assert.equal(reviews.length, 3);
+  assert.equal(reviews.filter((step) => step.status === "succeeded").length, 2);
+  const failed = reviews.find((step) => step.status === "failed")!;
+  assert.equal(failed.batchIndex, 2);
+  assert.equal(failed.batchCount, 3);
+  assert.equal(failed.claimCount, 10);
+  assert.match(failed.error ?? "", /timed out/i);
+  assert.match(failed.error ?? "", /180 seconds/);
+  assert.equal(failed.usage.totalTokens, null);
+  assert.equal(result.usage.totalTokens, null);
+  assert.ok(!JSON.stringify({ result, events }).includes("secret-sensitive"));
+});
+
+test("review batches reject eligibility and evidence IDs belonging to another batch", async () => {
+  const facts = Array.from(
+    { length: 11 },
+    (_, index) => `Acme product ${index} costs $20.`,
+  );
+  let firstBatchId = "";
+  const model = analysisModel((prompt) => {
+    if (prompt.response)
+      return {
+        claims: facts.map((text) => ({ text, quote: text, citedUrl: null })),
+      };
+    const claims = prompt.suppliedData!.claims;
+    if (claims.some((claim) => claim.text === facts[0])) {
+      firstBatchId = claims[0].id;
+      return {
+        summary: "The first group was reviewed without website evidence.",
+        recommendations: [],
+        claims: claims.map((claim) => ({
+          sourceClaimIds: [claim.id],
+          evidence: [],
+          needsUpdateUrls: [],
+        })),
+      };
+    }
+    assert.ok(firstBatchId);
+    return {
+      summary: "This cross-batch conclusion must not appear.",
+      recommendations: [],
+      claimChecks: [
+        {
+          sourceClaimId: firstBatchId,
+          eligibility: "factual",
+          reason: "This ID belongs to an earlier batch, not this request.",
+        },
+      ],
+      claims: [
+        {
+          sourceClaimIds: [firstBatchId],
+          evidence: [
+            { url: input.brandUrl, quote: facts[0], verdict: "Supports" },
+          ],
+          needsUpdateUrls: [],
+        },
+      ],
+    };
+  });
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: facts.join("\n") }],
+    [extractSnapshot(`<main>${facts[0]}</main>`, input.brandUrl)],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.equal(result.claims.length, 10);
+  assert.ok(result.claims.every((claim) => claim.evidence.length === 0));
+  assert.ok(
+    result.claims.every((claim) => claim.verdict === "Nothing relevant"),
+  );
+  assert.ok(!result.claims.some((claim) => claim.text === facts[10]));
+  assert.equal(result.responseCoverage?.[0].status, "incomplete");
+  assert.ok(!result.summary.includes("cross-batch conclusion"));
+  assert.ok(
+    result.ignoredReferences?.some((item) => item.reason.includes("unknown")),
+  );
+});
+
+test("identical assertions across batches merge without transferring provider-specific evidence", async () => {
+  const common = "Acme sells bicycles.";
+  const facts = Array.from(
+    { length: 10 },
+    (_, index) => `Acme product alpha ${index} costs $20.`,
+  );
+  const otherFacts = Array.from(
+    { length: 10 },
+    (_, index) => `Acme product beta ${index} costs $30.`,
+  );
+  const sources: ProviderResponse[] = [
+    { ...response, text: [common, ...facts].join("\n") },
+    {
+      ...response,
+      id: "gemini-response",
+      provider: "gemini",
+      text: [...otherFacts, common].join("\n"),
+    },
+  ];
+  const reviewedBatches: ModelPrompt["suppliedData"][] = [];
+  const contradiction = "Acme does not sell bicycles.";
+  const model = analysisModel((prompt) => {
+    if (prompt.response)
+      return {
+        claims: prompt.response.text
+          .split("\n")
+          .map((text) => ({ text, quote: text, citedUrl: null })),
+      };
+    reviewedBatches.push(prompt.suppliedData);
+    return {
+      summary: "Reviewed the supplied product assertions.",
+      recommendations: [],
+      claims: prompt.suppliedData!.claims.map((claim) => ({
+        sourceClaimIds: [claim.id],
+        evidence:
+          claim.text === common
+            ? [
+                {
+                  url: input.brandUrl,
+                  quote:
+                    claim.mentions[0].responseId === response.id
+                      ? common
+                      : contradiction,
+                  verdict:
+                    claim.mentions[0].responseId === response.id
+                      ? "Supports"
+                      : "Contradicts",
+                },
+              ]
+            : [],
+        needsUpdateUrls: [],
+      })),
+    };
+  });
+  const result = await analyseRun(
+    { ...input, providers: ["chatgpt", "gemini"] },
+    sources,
+    [
+      extractSnapshot(
+        `<main>${common} ${contradiction}</main>`,
+        input.brandUrl,
+      ),
+    ],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.deepEqual(
+    reviewedBatches.flatMap((batch, index) =>
+      batch!.claims.some((claim) => claim.text === common) ? [index] : [],
+    ),
+    [0, 2],
+  );
+  assert.equal(result.claims.length, 21);
+  const shared = result.claims.find((claim) => claim.text === common)!;
+  assert.equal(shared.mentions.length, 2);
+  assert.equal(shared.verdict, "Mixed");
+  const chatgpt = shared.providerAssessments?.find(
+    (assessment) => assessment.provider === "chatgpt",
+  );
+  const gemini = shared.providerAssessments?.find(
+    (assessment) => assessment.provider === "gemini",
+  );
+  assert.equal(chatgpt?.verdict, "Supports");
+  assert.deepEqual(
+    chatgpt?.evidence.map((item) => item.quote),
+    [common],
+  );
+  assert.equal(gemini?.verdict, "Contradicts");
+  assert.deepEqual(
+    gemini?.evidence.map((item) => item.quote),
+    [contradiction],
+  );
+  assert.ok(
+    result.responseCoverage?.every(
+      (coverage) =>
+        coverage.status === "extracted" && coverage.claimCount === 11,
+    ),
+  );
 });
 
 test("duplicate extracted assertions receive one independent eligibility decision", async () => {
@@ -1500,4 +1980,285 @@ test("duplicate extracted assertions receive one independent eligibility decisio
     /Duplicate extraction records disagree/,
   );
   assert.equal(conflicting.doGenerateCalls.length, 1);
+});
+
+test("claim verdicts and provider rollups preserve each source's evidence instead of inheriting another source's result", () => {
+  const second: ProviderResponse = {
+    ...response,
+    id: "claude-source",
+    provider: "claude",
+  };
+  const verified = verifyAnalysis(
+    {
+      ...raw,
+      claims: [
+        rawClaim,
+        {
+          ...rawClaim,
+          mentions: [{ ...rawClaim.mentions[0], responseId: second.id }],
+          evidence: [],
+        },
+      ],
+    },
+    input,
+    [response, second],
+    [snapshot],
+  );
+  assert.equal(verified.claims.length, 1);
+  assert.equal(verified.claims[0].outcome, "Confirmed");
+  assert.deepEqual(
+    verified.claims[0].providerAssessments?.map((item) => [
+      item.provider,
+      item.outcome,
+      item.verdict,
+    ]),
+    [
+      ["chatgpt", "Confirmed", "Supports"],
+      ["claude", "Inconclusive", "Nothing relevant"],
+    ],
+  );
+  const analysis: Analysis = {
+    ...verified,
+    usage: response.usage,
+    model: "test",
+  };
+  const scores = getProviderScores(analysis.claims, [response, second]);
+  assert.equal(scores.find((item) => item.provider === "chatgpt")?.score, 100);
+  assert.equal(scores.find((item) => item.provider === "claude")?.score, 0);
+  const assessments = getProviderAssessments(analysis, [response, second]);
+  assert.equal(assessments[0].outcome, "Confirmed");
+  assert.equal(assessments[1].outcome, "Inconclusive");
+  assert.equal(assessments[1].verdict, "Nothing relevant");
+  const incomplete = getProviderAssessments(
+    {
+      ...analysis,
+      responseCoverage: [
+        {
+          responseId: second.id,
+          provider: "claude",
+          status: "incomplete",
+          claimCount: 1,
+        },
+      ],
+    },
+    [second],
+    ["claude"],
+  )[0];
+  assert.equal(incomplete.status, "incomplete");
+  assert.equal(incomplete.outcome, null);
+  assert.equal(incomplete.verdict, null);
+  assert.equal(incomplete.claimCount, 1);
+  assert.equal(
+    getProviderAssessments(null, [response])[0].status,
+    "not-analysed",
+  );
+  const empty = getProviderAssessments({ ...analysis, claims: [] }, [
+    response,
+  ])[0];
+  assert.equal(empty.status, "no-claims");
+  assert.equal(empty.verdict, null);
+});
+
+test("provider assessments remain incomplete when fewer answers than expected were recorded", () => {
+  const analysis: Analysis = {
+    ...verifyAnalysis(raw, input, [response], [snapshot]),
+    usage: response.usage,
+    model: "test",
+    responseCoverage: [
+      {
+        responseId: response.id,
+        provider: response.provider,
+        status: "extracted",
+        claimCount: 1,
+      },
+    ],
+  };
+  for (const recorded of [[response], [response, response]]) {
+    const assessment = getProviderAssessments(
+      analysis,
+      recorded,
+      ["chatgpt"],
+      2,
+    )[0];
+    assert.equal(assessment.status, "incomplete");
+    assert.equal(assessment.outcome, null);
+    assert.equal(assessment.verdict, null);
+    assert.equal(assessment.claimCount, 1, "retain the known claim breakdown");
+    assert.equal(assessment.outcomeCounts.Confirmed, 1);
+  }
+  const complete = getProviderAssessments(
+    analysis,
+    [response],
+    ["chatgpt"],
+    1,
+  )[0];
+  assert.equal(complete.status, "analysed");
+  assert.equal(complete.outcome, "Confirmed");
+  const noClaims = getProviderAssessments(
+    { ...analysis, claims: [] },
+    [response],
+    ["chatgpt"],
+    2,
+  )[0];
+  assert.equal(noClaims.status, "incomplete");
+});
+
+test("source-specific stored evidence is re-scoped and mixed provider outcomes retain their breakdown", () => {
+  const confirmed = verifyAnalysis(raw, input, [response], [snapshot])
+    .claims[0];
+  const foreign = {
+    ...rawClaim.evidence[0],
+    url: "https://external.example/",
+    verified: true,
+  };
+  const legacy: Analysis = {
+    ...raw,
+    usage: response.usage,
+    model: "test",
+    error: null,
+    claims: [
+      {
+        ...confirmed,
+        providerAssessments: [
+          {
+            provider: "chatgpt",
+            outcome: "Confirmed",
+            verdict: "Supports",
+            evidence: [foreign],
+          },
+        ],
+      },
+    ],
+  };
+  const scoped = scopeStoredAnalysis(legacy, input.brandUrl, false);
+  assert.equal(scoped.summary, "");
+  assert.equal(
+    scoped.claims[0].providerAssessments?.[0].outcome,
+    "Inconclusive",
+  );
+  assert.equal(scoped.claims[0].providerAssessments?.[0].evidence.length, 0);
+  const mixed = getProviderAssessments(
+    {
+      ...legacy,
+      claims: [
+        confirmed,
+        {
+          ...confirmed,
+          id: "unsupported",
+          outcome: "Inconclusive",
+          verdict: "Nothing relevant",
+          providerAssessments: undefined,
+        },
+      ],
+    },
+    [response],
+  )[0];
+  assert.equal(mixed.outcome, "Inconclusive");
+  assert.equal(mixed.verdict, "Mixed");
+  assert.equal(mixed.outcomeCounts.Confirmed, 1);
+  assert.equal(mixed.outcomeCounts.Inconclusive, 1);
+  const reviewed = getProviderAssessments(
+    { ...legacy, claims: [{ ...confirmed, override: "inaccurate" }] },
+    [response],
+  )[0];
+  assert.equal(
+    reviewed.verdict,
+    "Supports",
+    "manual reviews must not rewrite website evidence",
+  );
+});
+
+test("differently worded source assertions cannot share a review group's evidence", async () => {
+  const alternative = {
+    ...response,
+    id: "different-source",
+    provider: "gemini" as const,
+    text: "Acme sells electric bicycles.",
+  };
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? {
+          claims: [
+            {
+              subject: "Acme",
+              text: prompt.response.text,
+              quote: prompt.response.text,
+              citedUrl: null,
+            },
+          ],
+        }
+      : {
+          summary: "This unsafe shared conclusion must not be shown.",
+          recommendations: [],
+          claims: [
+            {
+              sourceClaimIds: prompt.suppliedData!.claims.map(
+                (claim) => claim.id,
+              ),
+              evidence: rawClaim.evidence,
+              needsUpdateUrls: [],
+            },
+          ],
+        },
+  );
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: "Acme sells bicycles." }, alternative],
+    [snapshot],
+    async () => ({ model, modelId: "test" }),
+  );
+  assert.equal(result.claims.length, 2);
+  assert.ok(result.claims.every((claim) => claim.outcome === "Inconclusive"));
+  assert.equal(result.summary, "");
+  assert.ok(
+    result.ignoredReferences?.some((item) =>
+      item.reason.includes("differently worded"),
+    ),
+  );
+});
+
+test("analysis emits per-step timing and token usage for debugging without exposing provider errors", async () => {
+  const events: AnalysisStep[] = [];
+  const model = analysisModel();
+  const result = await analyseRun(
+    input,
+    [response],
+    [snapshot],
+    async () => ({ model, modelId: "test" }),
+    (step) => events.push(step),
+  );
+  assert.deepEqual(
+    events.map((event) => event.stage),
+    ["claim-extraction", "evidence-review"],
+  );
+  assert.ok(
+    events.every(
+      (event) =>
+        event.durationMs >= 0 && !Number.isNaN(Date.parse(event.startedAt)),
+    ),
+  );
+  assert.ok(events.every((event) => event.status === "succeeded"));
+  assert.equal(
+    events.reduce((total, event) => total + (event.usage.totalTokens ?? 0), 0),
+    result.usage.totalTokens,
+  );
+  assert.equal(events[0].provider, "chatgpt");
+  assert.equal(events[0].responseId, response.id);
+  const failed: AnalysisStep[] = [];
+  const failureModel = new MockLanguageModelV4({
+    doGenerate: async () => {
+      throw new Error("secret-sensitive-provider-body");
+    },
+  });
+  await analyseRun(
+    input,
+    [response],
+    [],
+    async () => ({ model: failureModel, modelId: "test" }),
+    (step) => failed.push(step),
+  );
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].status, "failed");
+  assert.equal(failed[0].usage.totalTokens, null);
+  assert.ok(!JSON.stringify(failed).includes("secret-sensitive"));
 });

@@ -50,6 +50,7 @@ test("cached inputs are discounted and total output includes reasoning tokens ex
     {
       inputTokens: 1000,
       outputTokens: 500,
+      outputTokenDetails: { textTokens: 350, reasoningTokens: 150 },
       inputTokenDetails: { cacheReadTokens: 800, cacheWriteTokens: 0 },
     },
     "CHATGPT",
@@ -61,6 +62,26 @@ test("cached inputs are discounted and total output includes reasoning tokens ex
   );
   assert.equal(result.cachedInputTokens, 800);
   assert.equal(result.outputTokens, 500);
+  assert.equal(result.textOutputTokens, 350);
+  assert.equal(result.reasoningTokens, 150);
+  assert.equal(result.totalTokens, 1500);
+});
+
+test("output-token diagnostics preserve missing and zero counts without changing totals or cost", () => {
+  const counts = { inputTokens: 1000, outputTokens: 500, totalTokens: 1500 };
+  const legacy = normalizeUsage(counts, "ANALYSIS", "gpt-5-mini");
+  assert.equal(legacy.textOutputTokens, undefined);
+  assert.equal(legacy.reasoningTokens, undefined);
+  const partial = normalizeUsage(
+    { ...counts, outputTokenDetails: { reasoningTokens: 0 } },
+    "ANALYSIS",
+    "gpt-5-mini",
+  );
+  assert.equal(partial.reasoningTokens, 0);
+  assert.equal(partial.textOutputTokens, null);
+  assert.equal(partial.outputTokens, legacy.outputTokens);
+  assert.equal(partial.totalTokens, legacy.totalTokens);
+  assert.equal(partial.estimatedCost, legacy.estimatedCost);
 });
 
 test("batch, long-context and unknown historical region rates are explicit", () => {

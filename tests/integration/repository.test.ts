@@ -26,6 +26,9 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
   };
   const run = await db.visibilityRun.create({
     data: {
+      project: {
+        create: { brandName: input.brandName, brandUrl: input.brandUrl },
+      },
       brandName: input.brandName,
       brandUrl: input.brandUrl,
       input: toJson(input),
@@ -250,6 +253,7 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
     );
   } finally {
     await db.visibilityRun.delete({ where: { id: run.id } });
+    await db.visibilityProject.delete({ where: { id: run.projectId } });
     await db.$disconnect();
   }
 });

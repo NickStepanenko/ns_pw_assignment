@@ -7,74 +7,157 @@ datasource db {
   provider = "postgresql"
 }
 
-model VisibilityRun {
-  id            String   @id @default(uuid())
-  brandName     String   @db.VarChar(400)
-  brandUrl      String   @db.VarChar(400)
-  input         Json
-  status        String   @default("queued")
-  analysis      Json?
-  error         String?
-  providerDurations Json @default("{}")
-  batchJobs Json @default("[]")
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-  responses     ProviderResult[]
-  snapshots     WebsiteSnapshot[]
-  claims        VisibilityClaim[]
+model VisibilityProject {
+  id          String          @id @default(uuid())
+  brandName   String          @db.VarChar(400)
+  brandUrl    String          @db.VarChar(400)
+  description String          @default("") @db.VarChar(2000)
+  prompts     String[]        @default([])
+  region      Json?
+  createdAt   DateTime        @default(now())
+  archivedAt  DateTime?
+  runs        VisibilityRun[]
+  schedule    RunSchedule?
 
+  @@index([archivedAt, createdAt(sort: Desc)])
+}
+
+model VisibilityRun {
+  id                         String              @id @default(uuid())
+  projectId                  String
+  scheduleId                 String?
+  scheduledFor               DateTime?
+  schedule                   RunSchedule?        @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
+  project                    VisibilityProject   @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  analysisStatus             String?
+  currentAnalysisExecutionId String?
+  brandName                  String              @db.VarChar(400)
+  brandUrl                   String              @db.VarChar(400)
+  input                      Json
+  status                     String              @default("queued")
+  analysis                   Json?
+  error                      String?
+  providerDurations          Json                @default("{}")
+  batchJobs                  Json                @default("[]")
+  createdAt                  DateTime            @default(now())
+  updatedAt                  DateTime            @updatedAt
+  responses                  ProviderResult[]
+  snapshots                  WebsiteSnapshot[]
+  claims                     VisibilityClaim[]
+  analysisExecutions         AnalysisExecution[]
+
+  @@unique([scheduleId, scheduledFor])
   @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt])
+  @@index([projectId, createdAt(sort: Desc)])
+}
+
+model RunSchedule {
+  id             String            @id @default(uuid())
+  projectId      String            @unique
+  project        VisibilityProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  enabled        Boolean           @default(false)
+  frequency      String
+  time           String            @db.VarChar(5)
+  timeZone       String            @default("Europe/Amsterdam") @db.VarChar(100)
+  weekday        Int?
+  monthDay       Int?
+  providers      String[]
+  nextRunAt      DateTime?
+  lastRunAt      DateTime?
+  lastRunId      String?
+  lastSkippedAt  DateTime?
+  lastSkipReason String?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  runs           VisibilityRun[]
+
+  @@index([enabled, nextRunAt])
+}
+
+model AnalysisExecution {
+  id                   String            @id @default(uuid())
+  runId                String
+  run                  VisibilityRun     @relation(fields: [runId], references: [id], onDelete: Cascade)
+  status               String            @default("queued")
+  includeInternalLinks Boolean           @default(true)
+  createdAt            DateTime          @default(now())
+  startedAt            DateTime?
+  completedAt          DateTime?
+  updatedAt            DateTime          @updatedAt
+  durationMs           Int?
+  fetchDurationMs      Int?
+  analysisDurationMs   Int?
+  model                String?
+  usage                Json
+  request              Json
+  snapshots            Json              @default("[]")
+  analysis             Json?
+  events               Json              @default("[]")
+  error                String?
+  pageCount            Int               @default(0)
+  successfulPageCount  Int               @default(0)
+  claims               VisibilityClaim[]
+
+  @@index([runId, createdAt(sort: Desc)])
   @@index([status, createdAt])
 }
 
 model ProviderResult {
-  id          String @id
-  runId       String
-  provider    String
-  prompt      String
-  data        Json
-  run         VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
-  mentions    ClaimMention[]
+  id       String         @id
+  runId    String
+  provider String
+  prompt   String
+  data     Json
+  run      VisibilityRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  mentions ClaimMention[]
+
   @@index([runId])
 }
 
 model WebsiteSnapshot {
-  id        String @id @default(uuid())
+  id        String        @id @default(uuid())
   runId     String
   url       String
   urlHash   String
   data      Json
-  fetchedAt DateTime @default(now())
+  fetchedAt DateTime      @default(now())
   run       VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
   @@unique([runId, urlHash])
 }
 
 model VisibilityClaim {
-  id        String @id @default(uuid())
-  runId     String
-  text      String
-  data      Json
-  override  String?
-  run       VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
-  mentions  ClaimMention[]
+  id          String             @id @default(uuid())
+  runId       String
+  text        String
+  data        Json
+  override    String?
+  executionId String?
+  execution   AnalysisExecution? @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  run         VisibilityRun      @relation(fields: [runId], references: [id], onDelete: Cascade)
+  mentions    ClaimMention[]
+
   @@index([runId])
+  @@index([executionId])
 }
 
 // One row per brand, website, citation, prompt and provider claim occurrence.
 model ClaimMention {
-  id          String @id @default(uuid())
+  id          String          @id @default(uuid())
   claimId     String
   responseId  String
-  brandName   String @db.VarChar(400)
-  brandUrl    String @db.VarChar(400)
-  citedUrl    String @default("")
+  brandName   String          @db.VarChar(400)
+  brandUrl    String          @db.VarChar(400)
+  citedUrl    String          @default("")
   provider    String
   prompt      String
   quote       String
   fingerprint String
   claim       VisibilityClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
-  response    ProviderResult @relation(fields: [responseId], references: [id], onDelete: Cascade)
+  response    ProviderResult  @relation(fields: [responseId], references: [id], onDelete: Cascade)
+
+  @@unique([claimId, fingerprint])
   @@index([brandName, provider])
   @@index([claimId])
-  @@unique([claimId, fingerprint])
 }

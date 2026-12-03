@@ -25,6 +25,18 @@ test("Gemini native Vertex batch serializes independent requests and maps succes
         assert.match(JSON.stringify(inputRows[0]), /First prompt/);
         assert.doesNotMatch(JSON.stringify(inputRows[0]), /Second prompt/);
         assert.match(JSON.stringify(inputRows[0]), /googleSearch/);
+        const first = inputRows[0].request as {
+          systemInstruction?: { parts: { text: string }[] };
+          contents: { parts: { text: string }[] }[];
+        };
+        assert.deepEqual(first.systemInstruction, {
+          parts: [{ text: "Use the Netherlands market and EUR prices." }],
+        });
+        assert.equal(first.contents[0].parts[0].text, "First prompt");
+        assert.equal(
+          "systemInstruction" in (inputRows[1].request as object),
+          false,
+        );
         return Response.json({});
       }
       if (url.endsWith("/batchPredictionJobs") && init?.method === "POST") {
@@ -95,6 +107,7 @@ test("Gemini native Vertex batch serializes independent requests and maps succes
         id: "one",
         type: "text",
         model: "test-model",
+        system: "Use the Netherlands market and EUR prices.",
         prompt: "First prompt",
       },
       {

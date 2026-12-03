@@ -7,15 +7,24 @@ import {
 } from "./evidence-scope";
 import { isBrandUrl, normalizePageUrl } from "./website-urls";
 import { estimateStoredUsage } from "./pricing";
+import { detectBrandMentions } from "./brand-mentions";
+import { getProviderAssessments } from "./scoring";
+import { RequestError } from "./http";
+import { regionDefaults } from "./regional-context";
+import { regionSchema } from "./validation";
 import type { Prisma } from "@/generated/prisma/client";
 import type {
   Analysis,
+  AnalysisExecution,
+  AnalysisStep,
+  NewRunInput,
   Claim,
   PageSnapshot,
   ProviderResponse,
   RunDetail,
   RunInput,
   RunSummary,
+  Usage,
 } from "./types";
 
 type RunRow = Awaited<
@@ -27,44 +36,129 @@ function summary(row: RunRow): RunSummary {
   const input = row.input as RunInput;
   return {
     id: row.id,
+    projectId: row.projectId,
+    scheduleId: row.scheduleId,
+    scheduledFor: row.scheduledFor?.toISOString() ?? null,
+    analysisStatus: row.analysisStatus as RunSummary["analysisStatus"],
     brandName: row.brandName,
     brandUrl: row.brandUrl,
     createdAt: row.createdAt.toISOString(),
     status: row.status as RunSummary["status"],
     prompts: input.prompts,
     providers: input.providers,
+    region: input.region == null ? null : regionSchema.parse(input.region),
   };
 }
-export async function listRuns() {
+export async function listRuns(projectId?: string) {
   return (
     await getPrisma().visibilityRun.findMany({
+      where: projectId ? { projectId } : undefined,
       orderBy: { createdAt: "desc" },
       take: 100,
     })
   ).map(summary);
 }
-export async function createRun(input: RunInput) {
-  return getPrisma().visibilityRun.create({
-    data: {
-      brandName: input.brandName,
-      brandUrl: input.brandUrl,
-      input: toJson(input),
-    },
+export async function createRun(request: NewRunInput) {
+  return getPrisma().$transaction(async (db) => {
+    // Serialize project archival and run creation so archived projects cannot
+    // accidentally accept a new run during a concurrent request.
+    await db.$queryRaw`SELECT "id" FROM "VisibilityProject" WHERE "id" = ${request.projectId} FOR UPDATE`;
+    const project = await db.visibilityProject.findUnique({
+      where: { id: request.projectId },
+      include: { schedule: { select: { timeZone: true } } },
+    });
+    if (!project) throw new RequestError("Project not found.", 404);
+    if (project.archivedAt)
+      throw new RequestError(
+        "Restore this project before creating a run.",
+        409,
+      );
+    const input: RunInput = {
+      brandName: project.brandName,
+      brandUrl: project.brandUrl,
+      prompts: request.prompts,
+      providers: request.providers,
+      region:
+        project.region !== null
+          ? regionSchema.parse(project.region)
+          : project.schedule
+            ? regionDefaults(project.schedule.timeZone)
+            : null,
+    };
+    return db.visibilityRun.create({
+      data: {
+        projectId: project.id,
+        brandName: input.brandName,
+        brandUrl: input.brandUrl,
+        input: toJson(input),
+      },
+    });
   });
 }
-export async function getRun(id: string): Promise<RunDetail | null> {
-  const row = await getPrisma().visibilityRun.findUnique({
+export async function getRun(
+  id: string,
+  executionId?: string,
+): Promise<RunDetail | null> {
+  const db = getPrisma();
+  const row = await db.visibilityRun.findUnique({
     where: { id },
-    include: { responses: true, snapshots: true, claims: true },
+    include: { responses: true, snapshots: true },
   });
   if (!row) return null;
-  const analysis = row.analysis as Analysis | null;
-  const snapshots = row.snapshots.map((value) => value.data as PageSnapshot);
+  const selectedExecutionId = executionId ?? row.currentAnalysisExecutionId;
+  const execution = selectedExecutionId
+    ? await db.analysisExecution.findFirst({
+        where: { id: selectedExecutionId, runId: id },
+      })
+    : null;
+  if (executionId && !execution)
+    throw new RequestError("Analysis execution not found for this run.", 404);
+  const executions = await db.analysisExecution.findMany({
+    where: { runId: id },
+    orderBy: { createdAt: "desc" },
+    select: {
+      id: true,
+      status: true,
+      includeInternalLinks: true,
+      createdAt: true,
+      startedAt: true,
+      completedAt: true,
+      durationMs: true,
+      fetchDurationMs: true,
+      analysisDurationMs: true,
+      usage: true,
+      model: true,
+      error: true,
+      pageCount: true,
+      successfulPageCount: true,
+      events: true,
+    },
+  });
+  const claimRows = await db.visibilityClaim.findMany({
+    where: { runId: id, executionId: execution?.id ?? null },
+    orderBy: { id: "asc" },
+  });
+  const analysis = (
+    execution ? execution.analysis : row.analysis
+  ) as Analysis | null;
+  const snapshots = execution
+    ? (execution.snapshots as PageSnapshot[])
+    : row.snapshots.map((value) => value.data as PageSnapshot);
   const hadExternalSnapshots = snapshots.some(
     (page) => !isBrandUrl(page.url, row.brandUrl),
   );
-  return {
+  const detail: RunDetail = {
     ...summary(row),
+    selectedExecutionId: execution?.id ?? null,
+    analysisExecutions: executions.map((value) => ({
+      ...value,
+      status: value.status as AnalysisExecution["status"],
+      createdAt: value.createdAt.toISOString(),
+      startedAt: value.startedAt?.toISOString() ?? null,
+      completedAt: value.completedAt?.toISOString() ?? null,
+      usage: value.usage as Usage,
+      events: value.events as AnalysisExecution["events"],
+    })),
     batchJobs: row.batchJobs as RunDetail["batchJobs"],
     providerDurationsMs:
       row.providerDurations as RunDetail["providerDurationsMs"],
@@ -75,6 +169,11 @@ export async function getRun(id: string): Promise<RunDetail | null> {
       );
       return {
         ...response,
+        brandMentions: detectBrandMentions(
+          response.text,
+          row.brandName,
+          row.brandUrl,
+        ),
         usage: estimateStoredUsage(
           response.usage,
           response.provider.toUpperCase(),
@@ -106,9 +205,9 @@ export async function getRun(id: string): Promise<RunDetail | null> {
               analysis.usage,
               "ANALYSIS",
               analysis.model,
-              { at: row.createdAt },
+              { at: execution?.createdAt ?? row.createdAt },
             ),
-            claims: row.claims.map((value) => ({
+            claims: claimRows.map((value) => ({
               ...(value.data as Claim),
               id: value.id,
               override: value.override as Claim["override"],
@@ -118,10 +217,36 @@ export async function getRun(id: string): Promise<RunDetail | null> {
           hadExternalSnapshots,
         )
       : null,
-    error: row.error,
+    error: execution ? execution.error : row.error,
   };
+  if (detail.analysis)
+    detail.analysis.providerAssessments = getProviderAssessments(
+      detail.analysis,
+      detail.responses,
+      detail.providers,
+      detail.prompts.length,
+    );
+  return detail;
 }
-export async function saveResponse(runId: string, response: ProviderResponse) {
+export async function saveResponse(
+  runId: string,
+  response: ProviderResponse,
+  brand?: Pick<RunInput, "brandName" | "brandUrl">,
+) {
+  const context =
+    brand ??
+    (await getPrisma().visibilityRun.findUniqueOrThrow({
+      where: { id: runId },
+      select: { brandName: true, brandUrl: true },
+    }));
+  response = {
+    ...response,
+    brandMentions: detectBrandMentions(
+      response.text,
+      context.brandName,
+      context.brandUrl,
+    ),
+  };
   await getPrisma().providerResult.upsert({
     where: { id: response.id },
     create: {
@@ -138,11 +263,50 @@ export async function saveAnalysis(
   runId: string,
   input: RunInput,
   analysis: Analysis,
+  options?: {
+    executionId: string;
+    snapshots: PageSnapshot[];
+    completion: {
+      status: "completed" | "partial";
+      runStatus: "completed" | "partial";
+      completedAt: Date;
+      durationMs: number;
+      analysisDurationMs: number;
+      events: AnalysisStep[];
+    };
+  },
 ) {
-  await getPrisma().$transaction(async (db) => {
+  return getPrisma().$transaction(async (db) => {
+    // Queueing, recovery and publication take this lock in the same order.
+    // A recovered worker cannot publish stale results or clear a newer queue.
+    await db.$queryRaw`SELECT "id" FROM "VisibilityRun" WHERE "id" = ${runId} FOR UPDATE`;
+    if (options) {
+      const { completion } = options;
+      const finished = await db.analysisExecution.updateMany({
+        where: { id: options.executionId, runId, status: "running" },
+        data: {
+          status: completion.status,
+          completedAt: completion.completedAt,
+          durationMs: completion.durationMs,
+          analysisDurationMs: completion.analysisDurationMs,
+          events: toJson(completion.events),
+          error: analysis.error,
+          analysis: toJson(analysis),
+          snapshots: toJson(options.snapshots),
+          usage: toJson(analysis.usage),
+          model: analysis.model,
+        },
+      });
+      if (!finished.count) return false;
+    }
     for (const claim of analysis.claims) {
       const created = await db.visibilityClaim.create({
-        data: { runId, text: claim.text, data: toJson(claim) },
+        data: {
+          runId,
+          executionId: options?.executionId,
+          text: claim.text,
+          data: toJson(claim),
+        },
       });
       await db.claimMention.createMany({
         data: claim.mentions.map((mention) => ({
@@ -167,7 +331,18 @@ export async function saveAnalysis(
     }
     await db.visibilityRun.update({
       where: { id: runId },
-      data: { analysis: toJson(analysis) },
+      data: {
+        analysis: toJson(analysis),
+        ...(options
+          ? {
+              currentAnalysisExecutionId: options.executionId,
+              analysisStatus: null,
+              status: options.completion.runStatus,
+              error: analysis.error,
+            }
+          : {}),
+      },
     });
+    return true;
   });
 }

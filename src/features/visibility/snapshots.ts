@@ -179,6 +179,7 @@ async function download(
   urlValue: string,
   signal: AbortSignal,
   brandUrl: string,
+  language?: string,
   redirects = 0,
 ): Promise<{ html: string; finalUrl: string; robots?: string }> {
   if (!isBrandUrl(urlValue, brandUrl))
@@ -210,6 +211,7 @@ async function download(
           "User-Agent": "BrandVisibilityResearch/1.0",
           Accept: "text/html,application/xhtml+xml",
           "Accept-Encoding": "identity",
+          ...(language ? { "Accept-Language": language } : {}),
         },
       },
       (response) => {
@@ -224,7 +226,7 @@ async function download(
             return;
           }
           const target = new URL(response.headers.location, url).href;
-          download(target, signal, brandUrl, redirects + 1).then(
+          download(target, signal, brandUrl, language, redirects + 1).then(
             resolve,
             reject,
           );
@@ -282,43 +284,85 @@ async function download(
 export async function collectSnapshots(
   urls: string[],
   brandUrl: string,
+  options: { includeInternalLinks?: boolean; language?: string } = {},
 ): Promise<PageSnapshot[]> {
-  const unique = brandUrls(urls, brandUrl);
-  const snapshots: PageSnapshot[] = new Array(unique.length);
-  let next = 0;
-  async function worker() {
-    while (next < unique.length) {
-      const index = next++;
-      const url = unique[index];
-      if (index >= MAX_PAGES) {
-        snapshots[index] = {
-          ...emptySnapshot(url),
-          error: `Not fetched: the ${MAX_PAGES}-page per-run limit was reached.`,
-        };
-        continue;
-      }
-      try {
-        const result = await download(
-          url,
-          AbortSignal.timeout(FETCH_TIMEOUT),
-          brandUrl,
-        );
-        snapshots[index] = extractSnapshot(
-          result.html,
-          url,
-          result.finalUrl,
-          result.robots,
-        );
-      } catch (error) {
-        const message =
-          error instanceof Error &&
-          /^(Private|Only |Too many|Website |The website)/.test(error.message)
-            ? error.message
-            : "Website could not be fetched within the time limit. Check its availability and public access.";
-        snapshots[index] = { ...emptySnapshot(url), error: message };
+  const language = options.language
+    ? Intl.getCanonicalLocales(options.language)[0]
+    : undefined;
+  const seeds = brandUrls(urls, brandUrl);
+  type Target = { url: string; depth: 0 | 1; discoveredFrom?: string[] };
+  async function fetchPages(targets: Target[], offset: number) {
+    const snapshots: PageSnapshot[] = new Array(targets.length);
+    let next = 0;
+    async function worker() {
+      while (next < targets.length) {
+        const index = next++;
+        const target = targets[index];
+        const { url } = target;
+        if (offset + index >= MAX_PAGES) {
+          snapshots[index] = {
+            ...emptySnapshot(url),
+            ...target,
+            error: `Not fetched: the ${MAX_PAGES}-page per-analysis limit was reached.`,
+          };
+          continue;
+        }
+        try {
+          const result = await download(
+            url,
+            AbortSignal.timeout(FETCH_TIMEOUT),
+            brandUrl,
+            language,
+          );
+          snapshots[index] = {
+            ...extractSnapshot(
+              result.html,
+              url,
+              result.finalUrl,
+              result.robots,
+            ),
+            ...target,
+          };
+        } catch (error) {
+          const message =
+            error instanceof Error &&
+            /^(Private|Only |Too many|Website |The website)/.test(error.message)
+              ? error.message
+              : "Website could not be fetched within the time limit. Check its availability and public access.";
+          snapshots[index] = {
+            ...emptySnapshot(url),
+            ...target,
+            error: message,
+          };
+        }
       }
     }
+    await Promise.all(
+      Array.from({ length: Math.min(4, targets.length) }, worker),
+    );
+    return snapshots;
   }
-  await Promise.all(Array.from({ length: Math.min(4, unique.length) }, worker));
-  return snapshots;
+  // Complete the seed set first so cited pages always have priority over links.
+  const snapshots = await fetchPages(
+    seeds.map((url) => ({ url, depth: 0 })),
+    0,
+  );
+  if (!options.includeInternalLinks) return snapshots;
+  const known = new Set(seeds);
+  const children = new Map<string, Target>();
+  for (const snapshot of snapshots) {
+    if (snapshot.status !== "succeeded") continue;
+    for (const url of brandUrls(snapshot.internalLinks, brandUrl)) {
+      if (known.has(url)) continue;
+      const target = children.get(url);
+      if (target) target.discoveredFrom!.push(snapshot.url);
+      else children.set(url, { url, depth: 1, discoveredFrom: [snapshot.url] });
+    }
+  }
+  // This is deliberately one extra pass: links found in children are retained
+  // as page metadata but never added to the fetch queue.
+  return [
+    ...snapshots,
+    ...(await fetchPages([...children.values()], seeds.length)),
+  ];
 }

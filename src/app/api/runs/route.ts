@@ -1,11 +1,19 @@
 import { createRun, listRuns } from "@/features/visibility/repository";
-import { runInputSchema } from "@/features/visibility/validation";
-import { isSameOrigin, readJson } from "@/features/visibility/http";
+import { newRunInputSchema } from "@/features/visibility/validation";
+import {
+  errorResponse,
+  isSameOrigin,
+  readJson,
+} from "@/features/visibility/http";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    return Response.json({ runs: await listRuns() });
+    return Response.json({
+      runs: await listRuns(
+        new URL(request.url).searchParams.get("projectId") ?? undefined,
+      ),
+    });
   } catch {
     return Response.json(
       {
@@ -31,7 +39,7 @@ export async function POST(request: Request) {
       { status: 400 },
     );
   }
-  const parsed = runInputSchema.safeParse(payload);
+  const parsed = newRunInputSchema.safeParse(payload);
   if (!parsed.success)
     return Response.json(
       { error: parsed.error.issues.map((issue) => issue.message).join(" ") },
@@ -40,13 +48,10 @@ export async function POST(request: Request) {
   try {
     const run = await createRun(parsed.data);
     return Response.json({ id: run.id }, { status: 202 });
-  } catch {
-    return Response.json(
-      {
-        error:
-          "Cannot save this run. Check the database connection and migrations.",
-      },
-      { status: 503 },
+  } catch (error) {
+    return errorResponse(
+      error,
+      "Cannot save this run. Check the database connection and migrations.",
     );
   }
 }

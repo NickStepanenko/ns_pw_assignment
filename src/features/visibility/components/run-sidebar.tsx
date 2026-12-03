@@ -14,6 +14,7 @@ import {
   Typography,
 } from "antd";
 import type { ProviderCapability, RunDetail, RunSummary } from "../types";
+import { formatRegion } from "../regional-context";
 import { ProviderTag, SafeLink, StatusTag } from "./presentation";
 import styles from "@/app/page.module.css";
 
@@ -36,6 +37,7 @@ export function RunSidebar({
 }) {
   const { token } = theme.useToken();
   const active = run?.status === "running" || run?.status === "queued";
+  const analysing = Boolean(run?.analysisStatus);
   const expected = run ? run.prompts.length * run.providers.length : 0;
   return (
     <aside aria-label="Run details" className={styles.sidebar}>
@@ -97,11 +99,21 @@ export function RunSidebar({
                     {new Date(run.createdAt).toLocaleString()}
                   </Typography.Text>
                 </Space>
+                <Typography.Text className={styles.wrapAnywhere}>
+                  Regional context:{" "}
+                  {run.region ? formatRegion(run.region) : "Not recorded"}
+                </Typography.Text>
               </Flex>
-              {active && (
+              {(active || analysing) && (
                 <Flex vertical gap={token.marginXXS} role="status">
                   <Typography.Text strong>
-                    {run.status === "queued" ? "Run queued" : "Run in progress"}
+                    {active
+                      ? run.status === "queued"
+                        ? "Run queued"
+                        : "Run in progress"
+                      : run.analysisStatus === "queued"
+                        ? "Analysis queued"
+                        : "Analysis in progress"}
                   </Typography.Text>
                   <Typography.Text type="secondary">
                     {run.responses.length}/{expected} responses saved · updates

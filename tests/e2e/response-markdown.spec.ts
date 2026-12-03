@@ -50,6 +50,7 @@ async function openResponse(
 ) {
   const run: RunDetail = {
     id: "markdown-run",
+    projectId: "markdown-project",
     brandName: "Adobe",
     brandUrl: "https://www.adobe.com/products/premiere/plans.html",
     createdAt: "2026-12-03T10:00:00Z",
@@ -86,6 +87,21 @@ async function openResponse(
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/providers")
       return route.fulfill({ json: { providers: [] } });
+    if (path === "/api/projects")
+      return route.fulfill({
+        json: {
+          projects: [
+            {
+              id: "markdown-project",
+              brandName: run.brandName,
+              brandUrl: run.brandUrl,
+              createdAt: run.createdAt,
+              archivedAt: null,
+              runCount: 1,
+            },
+          ],
+        },
+      });
     if (path === "/api/runs") return route.fulfill({ json: { runs: [run] } });
     return route.fulfill({ json: run });
   });
@@ -97,6 +113,29 @@ async function openResponse(
     .click();
   return page.getByRole("article", { name: "Provider response" });
 }
+
+test("answer brand mentions expose literal names and website occurrences independently of claims", async ({
+  page,
+}) => {
+  await openResponse(page, {
+    text: "Adobe sells creative software. Details: https://www.adobe.com/products/premiere.html. AdobeExtra is unrelated.",
+    sources: [
+      {
+        id: "metadata-only",
+        url: "https://www.adobe.com/another-page",
+        title: "Adobe search metadata",
+      },
+    ],
+  });
+  await expect(
+    page.getByText("2 (1 name, 1 website)", { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Detected brand mentions (2)" })
+    .click();
+  await expect(page.getByText("Characters 1–5", { exact: true })).toBeVisible();
+  await expect(page.getByText("Brand website", { exact: true })).toBeVisible();
+});
 
 test("provider Markdown renders rich content with safe links and no remote assets or HTML", async ({
   page,

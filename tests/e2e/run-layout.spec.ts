@@ -138,6 +138,23 @@ async function mockLayout(page: Page) {
   }));
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === "/api/projects")
+      return route.fulfill({
+        json: {
+          projects: [
+            {
+              id: "layout-project",
+              brandName: run.brandName,
+              brandUrl: run.brandUrl,
+              createdAt: run.createdAt,
+              archivedAt: null,
+              runCount: 1,
+            },
+          ],
+        },
+      });
+    if (path.endsWith("/schedule"))
+      return route.fulfill({ json: { schedule: null } });
     if (path === "/api/providers")
       return route.fulfill({ json: { providers: capabilities } });
     if (path === "/api/runs") return route.fulfill({ json: { runs: [run] } });
@@ -172,7 +189,10 @@ test("desktop separates run details from results and expands ignored references 
   expect(right).not.toBeNull();
   expect(right!.x).toBeGreaterThan(left!.x + left!.width);
   expect(right!.width).toBeGreaterThan(left!.width * 2);
-  expect(Math.abs(right!.y - left!.y)).toBeLessThan(2);
+  const projectBounds = await page
+    .getByRole("region", { name: "Projects", exact: true })
+    .boundingBox();
+  expect(Math.abs(right!.y - projectBounds!.y)).toBeLessThan(2);
   await expect(
     results.getByText("2 ignored references", { exact: true }),
   ).toBeVisible();
@@ -205,7 +225,7 @@ test("desktop separates run details from results and expands ignored references 
     "published token rates",
   );
   await page.getByRole("button", { name: "New run", exact: true }).click();
-  await expect(page.getByLabel("Brand name", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Prompt 1", { exact: true })).toBeVisible();
   const dialog = page.getByRole("dialog", {
     name: "New visibility run",
     exact: true,
@@ -263,7 +283,7 @@ test("new-run modal fits a mobile viewport and returns to the selected run on ca
     exact: true,
   });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByLabel("Brand name", { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel("Prompt 1", { exact: true })).toBeVisible();
   const bounds = await dialog.boundingBox();
   expect(bounds).not.toBeNull();
   expect(bounds!.x).toBeGreaterThanOrEqual(0);

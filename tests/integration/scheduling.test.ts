@@ -1,0 +1,234 @@
+import "dotenv/config";
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { getPrisma } from "../../src/lib/prisma";
+import {
+  archiveProject,
+  createProject,
+  listProjects,
+  updateProject,
+} from "../../src/features/visibility/projects";
+import { createRun } from "../../src/features/visibility/repository";
+import {
+  getProjectSchedule,
+  processDueSchedules,
+  saveProjectSchedule,
+} from "../../src/features/visibility/schedules";
+import type {
+  Project,
+  RunInput,
+  ScheduleInput,
+} from "../../src/features/visibility/types";
+
+const db = getPrisma();
+after(() => db.$disconnect());
+const config: ScheduleInput = {
+  enabled: true,
+  frequency: "daily",
+  time: "09:00",
+  timeZone: "Europe/Amsterdam",
+  weekday: null,
+  monthDay: null,
+  providers: ["chatgpt", "gemini"],
+};
+async function withProject(
+  action: (project: Project) => Promise<void>,
+  prompts = ["Describe Acme features"],
+) {
+  const project = await createProject({
+    brandName: "Scheduling fixture",
+    brandUrl: "https://example.com",
+    description: "Test only",
+    prompts,
+  });
+  try {
+    await action(project);
+  } finally {
+    await db.visibilityRun.deleteMany({ where: { projectId: project.id } });
+    await db.visibilityProject.delete({ where: { id: project.id } });
+  }
+}
+
+test("project prompt changes and per-run overrides preserve each other's snapshots", () =>
+  withProject(async (project) => {
+    const run = await createRun({
+      projectId: project.id,
+      prompts: ["Only this run"],
+      providers: ["chatgpt"],
+    });
+    assert.deepEqual(
+      (await listProjects()).find((value) => value.id === project.id)?.prompts,
+      project.prompts,
+    );
+    const updated = await updateProject(project.id, {
+      description: "New description",
+      prompts: ["Future default"],
+    });
+    assert.equal(updated.description, "New description");
+    assert.deepEqual(updated.prompts, ["Future default"]);
+    const stored = await db.visibilityRun.findUniqueOrThrow({
+      where: { id: run.id },
+    });
+    assert.deepEqual((stored.input as RunInput).prompts, ["Only this run"]);
+  }));
+
+test("concurrent scheduler ticks enqueue one durable occurrence using current project prompts", () =>
+  withProject(async (project) => {
+    const saved = await saveProjectSchedule(
+      project.id,
+      config,
+      new Date("2027-01-01T07:00:00Z"),
+    );
+    assert.equal(saved.nextRunAt, "2027-01-01T08:00:00.000Z");
+    await updateProject(project.id, {
+      description: "Updated before dispatch",
+      prompts: ["New scheduled question", "Pricing"],
+    });
+    const now = new Date("2027-01-01T08:00:00Z");
+    const counts = await Promise.all([
+      processDueSchedules(now),
+      processDueSchedules(now),
+    ]);
+    assert.equal(
+      counts.reduce((sum, value) => sum + value, 0),
+      1,
+    );
+    const rows = await db.visibilityRun.findMany({
+      where: { projectId: project.id },
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].scheduleId, saved.id);
+    assert.equal(rows[0].scheduledFor?.toISOString(), saved.nextRunAt);
+    assert.deepEqual((rows[0].input as RunInput).prompts, [
+      "New scheduled question",
+      "Pricing",
+    ]);
+    assert.deepEqual((rows[0].input as RunInput).providers, config.providers);
+    const schedule = await getProjectSchedule(project.id);
+    assert.equal(schedule?.lastRunId, rows[0].id);
+    assert.equal(schedule?.nextRunAt, "2027-01-02T08:00:00.000Z");
+    assert.equal(await processDueSchedules(now), 0);
+  }));
+
+test("downtime coalesces missed slots and active runs or analyses skip overlapping occurrences", () =>
+  withProject(async (project) => {
+    await saveProjectSchedule(
+      project.id,
+      config,
+      new Date("2027-01-01T07:00:00Z"),
+    );
+    assert.equal(
+      await processDueSchedules(new Date("2027-01-10T12:00:00Z")),
+      1,
+    );
+    assert.equal(
+      await db.visibilityRun.count({ where: { projectId: project.id } }),
+      1,
+    );
+    assert.equal(
+      (await getProjectSchedule(project.id))?.nextRunAt,
+      "2027-01-11T08:00:00.000Z",
+    );
+    assert.equal(
+      await processDueSchedules(new Date("2027-01-11T08:00:00Z")),
+      0,
+    );
+    assert.match(
+      (await getProjectSchedule(project.id))?.lastSkipReason ?? "",
+      /active run or analysis/,
+    );
+    await db.visibilityRun.updateMany({
+      where: { projectId: project.id },
+      data: { status: "completed", analysisStatus: "queued" },
+    });
+    assert.equal(
+      await processDueSchedules(new Date("2027-01-12T08:00:00Z")),
+      0,
+    );
+    await db.visibilityRun.updateMany({
+      where: { projectId: project.id },
+      data: { analysisStatus: null },
+    });
+    assert.equal(
+      await processDueSchedules(new Date("2027-01-13T08:00:00Z")),
+      1,
+    );
+    assert.equal((await getProjectSchedule(project.id))?.lastSkipReason, null);
+  }));
+
+test("archival and empty defaults pause schedules and restoration never silently reenables them", () =>
+  withProject(async (project) => {
+    await assert.rejects(
+      () => saveProjectSchedule(project.id, config),
+      /at least one project prompt/,
+    );
+    await updateProject(project.id, {
+      description: "Ready",
+      prompts: ["A saved question"],
+    });
+    await saveProjectSchedule(
+      project.id,
+      config,
+      new Date("2027-01-01T07:00:00Z"),
+    );
+    await archiveProject(project.id, true);
+    assert.equal((await getProjectSchedule(project.id))?.enabled, false);
+    assert.equal(
+      await processDueSchedules(new Date("2027-01-02T12:00:00Z")),
+      0,
+    );
+    await assert.rejects(
+      () => saveProjectSchedule(project.id, config),
+      /Restore/,
+    );
+    await archiveProject(project.id, false);
+    assert.equal((await getProjectSchedule(project.id))?.nextRunAt, null);
+    await saveProjectSchedule(
+      project.id,
+      config,
+      new Date("2027-01-03T07:00:00Z"),
+    );
+    await updateProject(project.id, {
+      description: "No defaults",
+      prompts: [],
+    });
+    assert.equal((await getProjectSchedule(project.id))?.enabled, false);
+    assert.equal((await getProjectSchedule(project.id))?.nextRunAt, null);
+    assert.equal(
+      await processDueSchedules(new Date("2027-01-04T12:00:00Z")),
+      0,
+    );
+  }, []));
+
+test("malformed stored schedules are paused without blocking valid due schedules", () =>
+  withProject(async (broken) => {
+    await saveProjectSchedule(
+      broken.id,
+      config,
+      new Date("2027-01-01T07:00:00Z"),
+    );
+    await db.runSchedule.update({
+      where: { projectId: broken.id },
+      data: { timeZone: "Invalid/Zone" },
+    });
+    await withProject(async (valid) => {
+      await saveProjectSchedule(
+        valid.id,
+        config,
+        new Date("2027-01-01T07:00:00Z"),
+      );
+      assert.equal(
+        await processDueSchedules(new Date("2027-01-01T08:00:00Z")),
+        1,
+      );
+      assert.equal((await getProjectSchedule(broken.id))?.enabled, false);
+      assert.match(
+        (await getProjectSchedule(broken.id))?.lastSkipReason ?? "",
+        /invalid/,
+      );
+      assert.equal(
+        await db.visibilityRun.count({ where: { projectId: valid.id } }),
+        1,
+      );
+    });
+  }));

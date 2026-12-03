@@ -22,12 +22,14 @@ import type { TableProps } from "antd";
 import {
   getClaimMentionCount,
   getClaimScore,
+  getProviderAssessments,
   getProviderScores,
 } from "../scoring";
 import type {
   Claim,
   PageSnapshot,
   ProviderId,
+  ProviderAssessment,
   RunDetail,
   Verdict,
 } from "../types";
@@ -43,6 +45,8 @@ import {
 import { RunNotices } from "./run-notices";
 import { ResponseMarkdown } from "./response-markdown";
 import { ResponseSources } from "./response-sources";
+import { AnalysisExecutions } from "./analysis-executions";
+import { detectBrandMentions } from "../brand-mentions";
 
 type ProviderMetric = {
   provider: ProviderId;
@@ -57,6 +61,7 @@ type ProviderMetric = {
   mentions: number;
   claimStatus: string;
   costNote: string;
+  assessment: ProviderAssessment;
 };
 const verdictLabels: Record<Verdict, string> = {
   Supports: "Supports · 100%",
@@ -212,20 +217,28 @@ function ClaimDetails({
                     mention.quote,
                     mention.citedUrl,
                   ]),
-                ).map(([key, mention]) => (
-                  <Flex vertical key={key} gap={token.marginXS}>
-                    <Space wrap>
-                      <ProviderTag provider={mention.provider} />
-                      <Typography.Text type="secondary">
-                        {mention.prompt}
-                      </Typography.Text>
-                    </Space>
-                    <Typography.Paragraph className={styles.quote}>
-                      “{mention.quote}”
-                    </Typography.Paragraph>
-                    {mention.citedUrl && <SafeLink url={mention.citedUrl} />}
-                  </Flex>
-                ))}
+                ).map(([key, mention]) => {
+                  const assessment =
+                    claim.providerAssessments?.find(
+                      (item) => item.provider === mention.provider,
+                    ) ?? claim;
+                  return (
+                    <Flex vertical key={key} gap={token.marginXS}>
+                      <Space wrap>
+                        <ProviderTag provider={mention.provider} />
+                        <Tag>{assessment.outcome}</Tag>
+                        <Tag>{assessment.verdict}</Tag>
+                        <Typography.Text type="secondary">
+                          {mention.prompt}
+                        </Typography.Text>
+                      </Space>
+                      <Typography.Paragraph className={styles.quote}>
+                        “{mention.quote}”
+                      </Typography.Paragraph>
+                      {mention.citedUrl && <SafeLink url={mention.citedUrl} />}
+                    </Flex>
+                  );
+                })}
               </Flex>
             ),
           },
@@ -239,10 +252,18 @@ export function RunResults({
   run,
   savingClaims,
   onOverride,
+  analysing = false,
+  onAnalyse,
+  onSelectExecution,
+  analysisDisabled = false,
 }: {
   run: RunDetail;
   savingClaims: Set<string>;
   onOverride: (id: string, override: Claim["override"]) => Promise<void>;
+  analysing?: boolean;
+  onAnalyse?: (includeInternalLinks: boolean) => Promise<void>;
+  onSelectExecution?: (id: string) => void;
+  analysisDisabled?: boolean;
 }) {
   const { token } = theme.useToken();
   const claims = run.analysis?.claims ?? [];
@@ -251,6 +272,22 @@ export function RunResults({
     (snapshot) => snapshot.url,
   );
   const scores = getProviderScores(claims, run.responses);
+  const assessments = getProviderAssessments(
+    run.analysis,
+    run.responses,
+    run.providers,
+    run.prompts.length,
+  );
+  const responsesWithMentions = run.responses.map((response) => ({
+    ...response,
+    brandMentions:
+      response.brandMentions ??
+      detectBrandMentions(
+        response.status === "succeeded" ? response.text : "",
+        run.brandName,
+        run.brandUrl,
+      ),
+  }));
   const active = run.status === "running" || run.status === "queued";
   const usage = [
     ...run.responses.map((response) => response.usage),
@@ -263,6 +300,9 @@ export function RunResults({
       (response) => response.provider === provider,
     );
     const score = scores.find((score) => score.provider === provider);
+    const assessment = assessments.find(
+      (assessment) => assessment.provider === provider,
+    )!;
     const coverage = run.analysis?.responseCoverage?.filter(
       (item) => item.provider === provider,
     );
@@ -270,7 +310,9 @@ export function RunResults({
       ? "Not analysed"
       : coverage?.some((item) => item.status === "incomplete")
         ? "Extraction incomplete"
-        : "No claims extracted";
+        : assessment.status === "incomplete"
+          ? "Analysis incomplete"
+          : "No claims extracted";
     return {
       provider,
       duration: run.providerDurationsMs?.[provider] ?? null,
@@ -282,10 +324,14 @@ export function RunResults({
       failed: responses.filter((response) => response.status === "failed")
         .length,
       expected: run.prompts.length,
-      score: score?.score ?? null,
-      confirmed: score?.confirmedPercentage ?? null,
+      score: assessment.status === "incomplete" ? null : (score?.score ?? null),
+      confirmed:
+        assessment.status === "incomplete"
+          ? null
+          : (score?.confirmedPercentage ?? null),
       mentions: score?.mentions ?? 0,
       claimStatus,
+      assessment,
       costNote:
         [
           ...new Set(
@@ -335,6 +381,34 @@ export function RunResults({
           <Typography.Text>
             {row.cost === null ? "Unavailable" : `$${row.cost.toFixed(5)}`}
           </Typography.Text>
+        </Tooltip>
+      ),
+    },
+    {
+      title: "Outcome / verdict",
+      key: "assessment",
+      render: (_, row) => (
+        <Tooltip
+          title={[
+            "Confirmed requires all claims to be confirmed. Any conflict gives Conflicting; otherwise missing evidence gives Inconclusive. Mixed means the claim verdicts differ.",
+            ...Object.entries(row.assessment.outcomeCounts).map(
+              ([outcome, count]) => `${outcome}: ${count}`,
+            ),
+            ...Object.entries(row.assessment.verdictCounts).map(
+              ([verdict, count]) => `${verdict}: ${count}`,
+            ),
+          ].join(" · ")}
+        >
+          <Space orientation="vertical" size={0}>
+            <Typography.Text>
+              {row.assessment.outcome ?? row.claimStatus}
+            </Typography.Text>
+            {row.assessment.verdict && (
+              <Typography.Text type="secondary">
+                {row.assessment.verdict}
+              </Typography.Text>
+            )}
+          </Space>
         </Tooltip>
       ),
     },
@@ -468,18 +542,20 @@ export function RunResults({
       />
     ) : (
       <Collapse
-        items={run.responses.map((response) => ({
+        items={responsesWithMentions.map((response) => ({
           key: response.id,
           label: (
-            <Space wrap>
-              <ProviderTag provider={response.provider} />
+            <Flex vertical gap={token.marginXS} className={styles.wrapAnywhere}>
+              <Flex align="center" gap={token.marginXS}>
+                <ProviderTag provider={response.provider} />
+                <Tag
+                  color={response.status === "succeeded" ? "success" : "error"}
+                >
+                  {response.status}
+                </Tag>
+              </Flex>
               <Typography.Text>{response.prompt}</Typography.Text>
-              <Tag
-                color={response.status === "succeeded" ? "success" : "error"}
-              >
-                {response.status}
-              </Tag>
-            </Space>
+            </Flex>
           ),
           children: (
             <Flex vertical gap={token.margin}>
@@ -517,6 +593,11 @@ export function RunResults({
                     ),
                   },
                   {
+                    key: "brandMentions",
+                    label: "Brand mentions in answer",
+                    children: `${response.brandMentions.total} (${response.brandMentions.nameCount} name, ${response.brandMentions.websiteCount} website)`,
+                  },
+                  {
                     key: "search",
                     label: "Web search",
                     children: response.searchEnabled
@@ -525,6 +606,48 @@ export function RunResults({
                   },
                 ]}
               />
+              {response.brandMentions.total > 0 && (
+                <Collapse
+                  size="small"
+                  items={[
+                    {
+                      key: "brand-mentions",
+                      label: `Detected brand mentions (${response.brandMentions.total})`,
+                      children: (
+                        <Flex vertical gap={token.marginSM}>
+                          <Typography.Text type="secondary">
+                            Exact brand-name and website occurrences in this
+                            answer, independent of factual claims. Website URLs
+                            use the configured origin; search metadata and the
+                            prompt are excluded.
+                          </Typography.Text>
+                          {response.brandMentions.matches.map((mention) => (
+                            <Flex
+                              key={`${mention.kind}-${mention.start}-${mention.end}`}
+                              vertical
+                              gap={token.marginXS}
+                            >
+                              <Space wrap>
+                                <Tag>
+                                  {mention.kind === "name"
+                                    ? "Brand name"
+                                    : "Brand website"}
+                                </Tag>
+                                <Typography.Text type="secondary">
+                                  Characters {mention.start + 1}–{mention.end}
+                                </Typography.Text>
+                              </Space>
+                              <Typography.Text className={styles.wrapAnywhere}>
+                                {mention.text}
+                              </Typography.Text>
+                            </Flex>
+                          ))}
+                        </Flex>
+                      ),
+                    },
+                  ]}
+                />
+              )}
               {response.error && (
                 <Alert
                   type="error"
@@ -582,6 +705,29 @@ export function RunResults({
                 size="small"
                 column={1}
                 items={[
+                  {
+                    key: "discovery",
+                    label: "Page source",
+                    children:
+                      snapshot.depth === 1
+                        ? "Internal link, one level"
+                        : "Brand or cited page",
+                  },
+                  ...(snapshot.discoveredFrom?.length
+                    ? [
+                        {
+                          key: "discoveredFrom",
+                          label: "Linked from",
+                          children: (
+                            <Space orientation="vertical" size={0}>
+                              {snapshot.discoveredFrom.map((url) => (
+                                <SafeLink key={url} url={url} />
+                              ))}
+                            </Space>
+                          ),
+                        },
+                      ]
+                    : []),
                   {
                     key: "description",
                     label: "Meta description",
@@ -722,7 +868,10 @@ export function RunResults({
           scroll={{ x: true }}
         />
         <Typography.Text type="secondary">
-          Provider execution times exclude the final ChatGPT analysis.
+          Provider execution times exclude the final ChatGPT analysis. Outcomes
+          and verdicts summarize the factual claims from each provider; hover
+          for the breakdown. Manual reviews change scores, not evidence
+          verdicts.
         </Typography.Text>
         <Tabs
           items={[
@@ -736,6 +885,27 @@ export function RunResults({
               key: "snapshots",
               label: `Website evidence (${pageSnapshots.length})`,
               children: snapshots,
+            },
+            {
+              key: "executions",
+              label: `Analysis history (${run.analysisExecutions?.length ?? 0})`,
+              children: (
+                <AnalysisExecutions
+                  executions={run.analysisExecutions ?? []}
+                  selectedExecutionId={run.selectedExecutionId}
+                  submitting={analysing}
+                  disabled={
+                    analysisDisabled ||
+                    active ||
+                    !run.responses.some(
+                      (response) => response.status === "succeeded",
+                    ) ||
+                    !onAnalyse
+                  }
+                  onAnalyse={onAnalyse ?? (async () => undefined)}
+                  onSelect={onSelectExecution ?? (() => undefined)}
+                />
+              ),
             },
           ]}
         />

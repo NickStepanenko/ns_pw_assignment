@@ -22,11 +22,13 @@ import {
   type ProviderId,
   type ProviderResponse,
   type ProviderSource,
+  type RunRegion,
   type Usage,
 } from "./types";
 
 import { createVertexBatchProvider } from "./vertex-batch";
 import { estimateStoredUsage } from "./pricing";
+import { regionalInstruction } from "./regional-context";
 
 type Source = Awaited<ReturnType<typeof generateText>>["sources"][number];
 
@@ -57,6 +59,7 @@ export function normalizeUsage(
   usage: {
     inputTokens?: number;
     outputTokens?: number;
+    outputTokenDetails?: { textTokens?: number; reasoningTokens?: number };
     totalTokens?: number;
     inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number };
   },
@@ -69,6 +72,12 @@ export function normalizeUsage(
     {
       inputTokens,
       outputTokens,
+      ...(usage.outputTokenDetails
+        ? {
+            textOutputTokens: usage.outputTokenDetails.textTokens ?? null,
+            reasoningTokens: usage.outputTokenDetails.reasoningTokens ?? null,
+          }
+        : {}),
       totalTokens:
         usage.totalTokens ??
         (inputTokens !== null && outputTokens !== null
@@ -163,7 +172,11 @@ type ResolvedProvider = {
   batchProvider?: Experimental_BatchProvider;
 };
 type ExecutionOptions = {
-  resolve?: (provider: ProviderId) => Promise<ResolvedProvider>;
+  region?: RunRegion | null;
+  resolve?: (
+    provider: ProviderId,
+    region?: RunRegion | null,
+  ) => Promise<ResolvedProvider>;
   onBatchStarted?: (reference: {
     provider: ProviderId;
     jobId: string;
@@ -204,6 +217,7 @@ function vertexBatch() {
 
 async function resolveProvider(
   provider: ProviderId,
+  region?: RunRegion | null,
 ): Promise<ResolvedProvider> {
   const capability = getProviderCapabilities().find(
     (item) => item.id === provider,
@@ -213,11 +227,18 @@ async function resolveProvider(
       `${capability.route} is not configured. ${capability.note}`,
     );
   const id = modelId(provider);
+  const userLocation = region
+    ? {
+        type: "approximate" as const,
+        country: region.countryCode,
+        timezone: region.timeZone,
+      }
+    : undefined;
   if (provider === "chatgpt") {
     const openai = openAIProvider();
     return {
       model: openai(id),
-      tools: { web_search: openai.tools.webSearch({}) },
+      tools: { web_search: openai.tools.webSearch({ userLocation }) },
       batchProvider: openai,
     };
   }
@@ -239,7 +260,12 @@ async function resolveProvider(
     });
     return {
       model: anthropic(id),
-      tools: { web_search: anthropic.tools.webSearch_20250305({ maxUses: 5 }) },
+      tools: {
+        web_search: anthropic.tools.webSearch_20250305({
+          maxUses: 5,
+          userLocation,
+        }),
+      },
       batchProvider: anthropic,
     };
   }
@@ -418,11 +444,16 @@ export async function executeProvider(
 ): Promise<ProviderResponse> {
   const started = Date.now();
   const response = responseBase(provider, prompt);
+  const language = options.region?.language.split("-")[0].toLowerCase();
   try {
-    const resolved = await (options.resolve ?? resolveProvider)(provider);
+    const resolved = await (options.resolve ?? resolveProvider)(
+      provider,
+      options.region,
+    );
     const result = await generateText({
       model: resolved.model,
       prompt,
+      system: regionalInstruction(options.region),
       tools: resolved.tools,
       include: provider === "perplexity" ? { responseBody: true } : undefined,
       maxOutputTokens: 4096,
@@ -434,7 +465,28 @@ export async function executeProvider(
         provider === "chatgpt"
           ? { openai: { store: false } }
           : provider === "perplexity"
-            ? { perplexity: { tools: [{ type: "web_search" }], max_steps: 5 } }
+            ? {
+                perplexity: {
+                  tools: [
+                    {
+                      type: "web_search",
+                      ...(options.region
+                        ? {
+                            user_location: {
+                              country: options.region.countryCode,
+                            },
+                          }
+                        : {}),
+                    },
+                  ],
+                  max_steps: 5,
+                  ...(language && /^[a-z]{2}$/.test(language)
+                    ? {
+                        language_preference: language,
+                      }
+                    : {}),
+                },
+              }
             : undefined,
     });
     const usage = normalizeUsage(
@@ -563,7 +615,10 @@ async function executeNativeBatch(
   }
   let failure: string | null = null;
   try {
-    const resolved = await (options.resolve ?? resolveProvider)(provider);
+    const resolved = await (options.resolve ?? resolveProvider)(
+      provider,
+      options.region,
+    );
     batchProvider = resolved.batchProvider;
     if (!batchProvider)
       throw new ConfigurationError(
@@ -576,6 +631,7 @@ async function executeNativeBatch(
         type: "text" as const,
         model: request.model,
         prompt: request.prompt,
+        system: regionalInstruction(options.region),
         maxOutputTokens: 4096,
         tools: resolved.tools,
         providerOptions:
