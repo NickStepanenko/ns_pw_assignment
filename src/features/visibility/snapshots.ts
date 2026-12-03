@@ -5,28 +5,13 @@ import { isIP } from "node:net";
 import { load } from "cheerio";
 import ipaddr from "ipaddr.js";
 import type { PageSnapshot } from "./types";
+import { brandUrls, isBrandUrl, normalizePageUrl } from "./website-urls";
 
 const MAX_PAGES = 20;
 const MAX_BYTES = 1_500_000;
 const MAX_TEXT = 20_000;
 const FETCH_TIMEOUT = 12_000;
 const MAX_REDIRECTS = 4;
-
-export function normalizePageUrl(value: string): string {
-  const url = new URL(value);
-  if (
-    !["http:", "https:"].includes(url.protocol) ||
-    url.username ||
-    url.password
-  )
-    throw new Error(
-      "Only public HTTP(S) URLs without credentials are supported.",
-    );
-  if (url.port && !["80", "443"].includes(url.port))
-    throw new Error("Only standard website ports are supported.");
-  url.hash = "";
-  return url.href;
-}
 
 export function isPublicAddress(address: string): boolean {
   try {
@@ -70,6 +55,11 @@ export function extractSnapshot(
   finalUrl = requestedUrl,
   robotsHeader?: string,
 ): PageSnapshot {
+  if (!isBrandUrl(finalUrl, requestedUrl))
+    return {
+      ...emptySnapshot(requestedUrl),
+      error: "Website redirect outside the brand URL origin was blocked.",
+    };
   const $ = load(html);
   const cleanText = (value: string) => value.replace(/\s+/g, " ").trim();
   const title = cleanText($("title").first().text()).slice(0, 1000);
@@ -93,10 +83,12 @@ export function extractSnapshot(
     .map((_, element) => $(element).attr("content") ?? "")
     .get();
   if (robotsHeader) robots.push(robotsHeader);
-  const canonicalUrl = absoluteLink(
+  const canonical = absoluteLink(
     $('link[rel="canonical"]').attr("href"),
     finalUrl,
   );
+  const canonicalUrl =
+    canonical && isBrandUrl(canonical, requestedUrl) ? canonical : null;
   $(
     'script,style,svg,noscript,iframe,canvas,nav,footer,header,[role="navigation"],[hidden],[aria-hidden="true"],form,[data-cookie-banner],#onetrust-banner-sdk,[id*="cookie-banner"],[class*="cookie-banner"],[id*="cookie-consent"],[class*="cookie-consent"],[id*="consent-banner"],[class*="consent-banner"]',
   ).remove();
@@ -119,16 +111,13 @@ export function extractSnapshot(
     .get()
     .filter(Boolean)
     .slice(0, 30);
-  const hostname = new URL(finalUrl).hostname;
   const internalLinks = [
     ...new Set(
       content
         .find("a[href]")
         .map((_, element) => absoluteLink($(element).attr("href"), finalUrl))
         .get()
-        .filter(
-          (url): url is string => !!url && new URL(url).hostname === hostname,
-        ),
+        .filter((url): url is string => !!url && isBrandUrl(url, requestedUrl)),
     ),
   ].slice(0, 50);
   // Insert separators before normalizing so adjacent block elements stay readable.
@@ -189,8 +178,13 @@ async function publicAddresses(url: URL, signal: AbortSignal) {
 async function download(
   urlValue: string,
   signal: AbortSignal,
+  brandUrl: string,
   redirects = 0,
 ): Promise<{ html: string; finalUrl: string; robots?: string }> {
+  if (!isBrandUrl(urlValue, brandUrl))
+    throw new Error(
+      "Website redirect outside the brand URL origin was blocked.",
+    );
   const url = new URL(normalizePageUrl(urlValue));
   const addresses = await publicAddresses(url, signal);
   const destination =
@@ -230,7 +224,10 @@ async function download(
             return;
           }
           const target = new URL(response.headers.location, url).href;
-          download(target, signal, redirects + 1).then(resolve, reject);
+          download(target, signal, brandUrl, redirects + 1).then(
+            resolve,
+            reject,
+          );
           return;
         }
         if (status < 200 || status >= 300) {
@@ -284,18 +281,9 @@ async function download(
 
 export async function collectSnapshots(
   urls: string[],
+  brandUrl: string,
 ): Promise<PageSnapshot[]> {
-  const unique = [
-    ...new Set(
-      urls.map((url) => {
-        try {
-          return normalizePageUrl(url);
-        } catch {
-          return url;
-        }
-      }),
-    ),
-  ];
+  const unique = brandUrls(urls, brandUrl);
   const snapshots: PageSnapshot[] = new Array(unique.length);
   let next = 0;
   async function worker() {
@@ -310,7 +298,11 @@ export async function collectSnapshots(
         continue;
       }
       try {
-        const result = await download(url, AbortSignal.timeout(FETCH_TIMEOUT));
+        const result = await download(
+          url,
+          AbortSignal.timeout(FETCH_TIMEOUT),
+          brandUrl,
+        );
         snapshots[index] = extractSnapshot(
           result.html,
           url,

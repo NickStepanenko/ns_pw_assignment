@@ -171,6 +171,7 @@ test("requires brand, URL, providers, and nonempty prompts; add/remove and maxim
 }) => {
   const submissions = await mockApi(page);
   await page.goto("/");
+  await page.getByRole("button", { name: "New run", exact: true }).click();
   const submit = page.getByRole("button", {
     name: "Run analysis",
     exact: true,
@@ -214,6 +215,7 @@ test("submits one valid run and displays its queued state", async ({
 }) => {
   const submissions = await mockApi(page);
   await page.goto("/");
+  await page.getByRole("button", { name: "New run", exact: true }).click();
   await page.getByLabel("Brand name").fill("Northstar");
   await page.getByLabel("Brand website").fill("invalid-url");
   await page
@@ -228,7 +230,13 @@ test("submits one valid run and displays its queued state", async ({
   await page.getByLabel("Brand website").fill("https://northstar.example");
   await page.getByRole("button", { name: "Run analysis", exact: true }).click();
   await expect(page.getByText("Run queued", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("dialog", { name: "New visibility run", exact: true }),
+  ).not.toBeVisible();
   expect(submissions).toHaveLength(1);
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  await expect(page.getByLabel("Brand name", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Prompt 1", { exact: true })).toHaveValue("");
 });
 
 test("preserves partial responses and applies exclusive, persisted claim reviews", async ({
@@ -292,17 +300,361 @@ test("fits a mobile viewport and keeps run history and findings usable", async (
     () => document.documentElement.scrollWidth <= window.innerWidth,
   );
   expect(fits).toBe(true);
-  const historyButton = page.getByRole("button", { name: /^Northstar \d/ });
-  const buttonBox = await historyButton.boundingBox();
-  const labelBox = await historyButton.locator("strong").boundingBox();
-  expect(buttonBox).not.toBeNull();
-  expect(labelBox).not.toBeNull();
-  expect(labelBox!.y).toBeGreaterThanOrEqual(buttonBox!.y);
-  expect(labelBox!.y + labelBox!.height).toBeLessThanOrEqual(
-    buttonBox!.y + buttonBox!.height,
+  const historySelect = page.getByRole("combobox", {
+    name: "Select saved run",
+  });
+  await expect(historySelect).toBeVisible();
+  const selectorBox = await historySelect.boundingBox();
+  const sidebarBox = await page
+    .getByRole("complementary", { name: "Run details" })
+    .boundingBox();
+  expect(selectorBox).not.toBeNull();
+  expect(sidebarBox).not.toBeNull();
+  expect(selectorBox!.x).toBeGreaterThanOrEqual(sidebarBox!.x);
+  expect(selectorBox!.x + selectorBox!.width).toBeLessThanOrEqual(
+    sidebarBox!.x + sidebarBox!.width,
   );
   await page.screenshot({
     path: "/private/tmp/ns-pw-mobile.png",
     fullPage: true,
   });
+});
+
+test("completed runs stay idle until an explicit refresh", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/")) requests.push(path);
+  });
+  await mockApi(page, { ...structuredClone(fixture), status: "completed" });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  const before = [...requests];
+  // Completed and partial runs must not keep the API busy while the page is idle.
+  await page.waitForTimeout(6500);
+  expect(requests).toEqual(before);
+  await page.getByRole("button", { name: "Refresh run history" }).click();
+  await expect.poll(() => requests.length).toBe(before.length + 3);
+  for (const path of ["/api/providers", "/api/runs", "/api/runs/test-run"])
+    expect(requests.filter((request) => request === path)).toHaveLength(
+      before.filter((request) => request === path).length + 1,
+    );
+});
+
+test("active runs refresh results and stop polling after the final status", async ({
+  page,
+}) => {
+  let completed = false;
+  const requests: string[] = [];
+  const finalRun = {
+    ...structuredClone(fixture),
+    status: "completed" as const,
+    analysis: {
+      ...structuredClone(fixture.analysis!),
+      summary: "Final analysis received automatically.",
+    },
+  };
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    requests.push(path);
+    if (path === "/api/providers")
+      return route.fulfill({ json: { providers: capabilities } });
+    const run = completed
+      ? finalRun
+      : { ...finalRun, status: "running", analysis: null, responses: [] };
+    return route.fulfill({
+      json: path === "/api/runs" ? { runs: [run] } : run,
+    });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  const configRequests = requests.filter(
+    (path) => path === "/api/providers",
+  ).length;
+  const historyRequests = requests.filter(
+    (path) => path === "/api/runs",
+  ).length;
+  completed = true;
+  await expect(
+    page.getByText("Final analysis received automatically.", { exact: true }),
+  ).toBeVisible({ timeout: 10000 });
+  expect(
+    requests.filter((path) => path === "/api/runs").length,
+  ).toBeGreaterThan(historyRequests);
+  expect(requests.filter((path) => path === "/api/providers")).toHaveLength(
+    configRequests,
+  );
+  const after = [...requests];
+  await page.waitForTimeout(6500);
+  expect(requests).toEqual(after);
+});
+
+test("history tracks an unselected active run without reloading completed detail", async ({
+  page,
+}) => {
+  const selected = { ...structuredClone(fixture), status: "completed" };
+  let otherStatus = "running";
+  const requests: string[] = [];
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    requests.push(path);
+    if (path === "/api/providers")
+      return route.fulfill({ json: { providers: capabilities } });
+    if (path === "/api/runs")
+      return route.fulfill({
+        json: {
+          runs: [
+            selected,
+            { ...selected, id: "other-run", status: otherStatus },
+          ],
+        },
+      });
+    return route.fulfill({ json: selected });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  const before = [...requests];
+  await expect
+    .poll(() => requests.length, { timeout: 10000 })
+    .toBe(before.length + 1);
+  expect(requests.at(-1)).toBe("/api/runs");
+  otherStatus = "failed";
+  await expect
+    .poll(() => requests.length, { timeout: 10000 })
+    .toBe(before.length + 2);
+  const after = [...requests];
+  await page.waitForTimeout(6500);
+  expect(requests).toEqual(after);
+  expect(requests.filter((path) => path === "/api/runs/test-run")).toHaveLength(
+    before.filter((path) => path === "/api/runs/test-run").length,
+  );
+});
+
+test("run selection fetches only its detail and ignores a late previous response", async ({
+  page,
+}) => {
+  const first = structuredClone(fixture);
+  const second = {
+    ...structuredClone(fixture),
+    id: "second-run",
+    brandName: "Second brand",
+  };
+  const third = {
+    ...structuredClone(fixture),
+    id: "third-run",
+    brandName: "Third brand",
+  };
+  const requests: string[] = [];
+  let secondDelivered = false;
+  let releaseSecond = () => {};
+  const secondReady = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    requests.push(path);
+    if (path === "/api/providers")
+      return route.fulfill({ json: { providers: capabilities } });
+    if (path === "/api/runs")
+      return route.fulfill({ json: { runs: [first, second, third] } });
+    if (path === "/api/runs/second-run") {
+      await secondReady;
+      await route.fulfill({ json: second });
+      secondDelivered = true;
+      return;
+    }
+    return route.fulfill({ json: path.endsWith("third-run") ? third : first });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  const configurationRequests = requests.filter(
+    (path) => path === "/api/providers",
+  ).length;
+  const historyRequests = requests.filter(
+    (path) => path === "/api/runs",
+  ).length;
+  await page.getByRole("combobox", { name: "Select saved run" }).click();
+  await page
+    .getByText(/^Second brand ·/)
+    .last()
+    .click();
+  await expect.poll(() => requests.includes("/api/runs/second-run")).toBe(true);
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByLabel("Loading selected run")).toBeVisible();
+  await page.getByRole("combobox", { name: "Select saved run" }).click();
+  await page
+    .getByText(/^Third brand ·/)
+    .last()
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Third brand", exact: true }),
+  ).toBeVisible();
+  releaseSecond();
+  await expect.poll(() => secondDelivered).toBe(true);
+  await expect(
+    page.getByRole("heading", { name: "Third brand", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("combobox", { name: "Select saved run" }).click();
+  await page
+    .getByText(/^Northstar ·/)
+    .last()
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Northstar", exact: true }),
+  ).toBeVisible();
+  expect(requests.filter((path) => path === "/api/providers")).toHaveLength(
+    configurationRequests,
+  );
+  expect(requests.filter((path) => path === "/api/runs")).toHaveLength(
+    historyRequests,
+  );
+});
+
+test("renders repeated headings and duplicate saved results without React key errors", async ({
+  page,
+}) => {
+  const keyErrors: string[] = [];
+  page.on("console", (message) => {
+    if (/same key|unique.*key|key.*unique/i.test(message.text()))
+      keyErrors.push(message.text());
+  });
+  page.on("pageerror", (error) => keyErrors.push(error.message));
+  const run = structuredClone(fixture);
+  const claim = run.analysis!.claims[0];
+  claim.evidence.push({ ...claim.evidence[0] });
+  claim.mentions.push({ ...claim.mentions[0] });
+  claim.needsUpdateUrls = [run.snapshots[0].url, run.snapshots[0].url];
+  const recommendation = run.analysis!.recommendations[0];
+  recommendation.evidenceUrls.push(recommendation.evidenceUrls[0]);
+  run.analysis!.recommendations.push(structuredClone(recommendation), {
+    ...structuredClone(recommendation),
+    priority: "low",
+  });
+  run.responses[0].citations.push(run.responses[0].citations[0]);
+  run.snapshots[0].headings.push(
+    { level: 2, text: "Details" },
+    { level: 2, text: "Details" },
+  );
+  run.snapshots[0].internalLinks = [run.snapshots[0].url, run.snapshots[0].url];
+  run.snapshots.push(structuredClone(run.snapshots[0]), {
+    ...structuredClone(run.snapshots[0]),
+    title: "Second saved version",
+    fetchedAt: "2026-12-02T18:02:00Z",
+  });
+  await mockApi(page, run);
+  await page.goto("/");
+  await expect(
+    page.getByText("Clarify delivery pricing", { exact: true }),
+  ).toHaveCount(2);
+  await page
+    .getByText("Northstar offers free delivery.", { exact: true })
+    .click();
+  await page.getByText("Provider mentions (1)", { exact: true }).click();
+  await expect(page.getByText("Verbatim quote verified")).toHaveCount(1);
+  await page.getByRole("tab", { name: "Responses (2)" }).click();
+  await page
+    .getByRole("tabpanel", { name: "Responses (2)" })
+    .getByText("What does Northstar offer?", { exact: true })
+    .filter({ visible: true })
+    .first()
+    .click();
+  await expect(page.getByText("Cited sources", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "Website evidence (1)" }).click();
+  await expect(page.getByText("Shipping policy", { exact: true })).toHaveCount(
+    0,
+  );
+  await page.getByText("Second saved version", { exact: true }).click();
+  await expect(page.getByText("H2: Details", { exact: true })).toHaveCount(2);
+  expect(keyErrors).toEqual([]);
+});
+
+test("new-run modal preserves drafts and guards submission until a failed request can be retried", async ({
+  page,
+}) => {
+  await mockApi(page);
+  let posts = 0;
+  let releaseRequest = () => {};
+  const requestReady = new Promise<void>((resolve) => {
+    releaseRequest = resolve;
+  });
+  await page.route("**/api/runs", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posts++;
+    if (posts !== 1) return route.fallback();
+    await requestReady;
+    return route.fulfill({
+      status: 503,
+      json: { error: "The run could not be saved. Please try again." },
+    });
+  });
+  await page.goto("/");
+  await expect(page.getByLabel("Brand name", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "New visibility run",
+    exact: true,
+  });
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel("Brand name", { exact: true }).fill("Draft brand");
+  await dialog
+    .getByLabel("Brand website", { exact: true })
+    .fill("https://draft.example");
+  await dialog
+    .getByLabel("Prompt 1", { exact: true })
+    .fill("Describe this brand.");
+  await dialog.getByRole("button", { name: "ChatGPT", exact: true }).click();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await page.getByRole("button", { name: "New run", exact: true }).click();
+  await expect(dialog.getByLabel("Brand name", { exact: true })).toHaveValue(
+    "Draft brand",
+  );
+  await expect(dialog.getByLabel("Prompt 1", { exact: true })).toHaveValue(
+    "Describe this brand.",
+  );
+  await dialog
+    .getByRole("button", { name: "Run analysis", exact: true })
+    .click();
+  await expect.poll(() => posts).toBe(1);
+  await expect(
+    dialog.getByRole("button", { name: "Run analysis", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Cancel", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Close", exact: true }),
+  ).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await page.mouse.click(10, 10);
+  await dialog
+    .locator("form")
+    .evaluate((form: HTMLFormElement) => form.requestSubmit());
+  await expect(dialog).toBeVisible();
+  expect(posts).toBe(1);
+  releaseRequest();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "The run could not be saved. Please try again.",
+  );
+  await expect(dialog.getByLabel("Brand name", { exact: true })).toHaveValue(
+    "Draft brand",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Run analysis", exact: true }),
+  ).toBeEnabled();
+  await dialog
+    .getByRole("button", { name: "Run analysis", exact: true })
+    .click();
+  await expect.poll(() => posts).toBe(2);
+  await expect(dialog).not.toBeVisible();
 });

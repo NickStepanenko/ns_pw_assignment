@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 import { getPrisma } from "@/lib/prisma";
+import {
+  scopeResponse,
+  scopeSnapshot,
+  scopeStoredAnalysis,
+} from "./evidence-scope";
+import { isBrandUrl, normalizePageUrl } from "./website-urls";
+import { estimateStoredUsage } from "./pricing";
 import type { Prisma } from "@/generated/prisma/client";
 import type {
   Analysis,
@@ -52,22 +59,64 @@ export async function getRun(id: string): Promise<RunDetail | null> {
   });
   if (!row) return null;
   const analysis = row.analysis as Analysis | null;
+  const snapshots = row.snapshots.map((value) => value.data as PageSnapshot);
+  const hadExternalSnapshots = snapshots.some(
+    (page) => !isBrandUrl(page.url, row.brandUrl),
+  );
   return {
     ...summary(row),
     batchJobs: row.batchJobs as RunDetail["batchJobs"],
     providerDurationsMs:
       row.providerDurations as RunDetail["providerDurationsMs"],
-    responses: row.responses.map((value) => value.data as ProviderResponse),
-    snapshots: row.snapshots.map((value) => value.data as PageSnapshot),
+    responses: row.responses.map((value) => {
+      const response = scopeResponse(
+        value.data as ProviderResponse,
+        row.brandUrl,
+      );
+      return {
+        ...response,
+        usage: estimateStoredUsage(
+          response.usage,
+          response.provider.toUpperCase(),
+          response.model,
+          {
+            at: row.createdAt,
+            batch: (row.batchJobs as RunDetail["batchJobs"])?.some(
+              (job) => job.provider === response.provider,
+            ),
+          },
+        ),
+      };
+    }),
+    snapshots: [
+      ...new Map(
+        snapshots
+          .filter((page) => isBrandUrl(page.url, row.brandUrl))
+          .map((page) => [
+            normalizePageUrl(page.url),
+            scopeSnapshot(page, row.brandUrl),
+          ]),
+      ).values(),
+    ],
     analysis: analysis
-      ? {
-          ...analysis,
-          claims: row.claims.map((value) => ({
-            ...(value.data as Claim),
-            id: value.id,
-            override: value.override as Claim["override"],
-          })),
-        }
+      ? scopeStoredAnalysis(
+          {
+            ...analysis,
+            usage: estimateStoredUsage(
+              analysis.usage,
+              "ANALYSIS",
+              analysis.model,
+              { at: row.createdAt },
+            ),
+            claims: row.claims.map((value) => ({
+              ...(value.data as Claim),
+              id: value.id,
+              override: value.override as Claim["override"],
+            })),
+          },
+          row.brandUrl,
+          hadExternalSnapshots,
+        )
       : null,
     error: row.error,
   };

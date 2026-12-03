@@ -1,6 +1,11 @@
 "use client";
 
-import { BarChartOutlined, ReloadOutlined } from "@ant-design/icons";
+import { useRef, useState } from "react";
+import {
+  BarChartOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+} from "@ant-design/icons";
 import {
   Alert,
   Button,
@@ -9,6 +14,7 @@ import {
   Empty,
   Flex,
   Grid,
+  Modal,
   Row,
   Skeleton,
   Space,
@@ -18,13 +24,30 @@ import {
 import styles from "@/app/page.module.css";
 import { RunForm } from "./components/run-form";
 import { RunResults } from "./components/run-results";
-import { StatusTag } from "./components/presentation";
+import { RunSidebar } from "./components/run-sidebar";
 import { useRuns } from "./components/use-runs";
 
 export function Dashboard() {
   const { token } = theme.useToken();
   const screens = Grid.useBreakpoint();
   const state = useRuns();
+  const [creating, setCreating] = useState(false);
+  const [formVersion, setFormVersion] = useState(0);
+  const resetDraftOnOpenRef = useRef(false);
+  const openRunModal = () => {
+    if (resetDraftOnOpenRef.current) {
+      setFormVersion((value) => value + 1);
+      resetDraftOnOpenRef.current = false;
+    }
+    state.clearCreationError();
+    setCreating(true);
+  };
+  const closeRunModal = () => {
+    if (!state.submitting) setCreating(false);
+  };
+  const selectedRun =
+    state.detail?.id === state.selectedId ? state.detail : null;
+
   return (
     <div
       className={styles.page}
@@ -50,101 +73,113 @@ export function Dashboard() {
                 AI visibility
               </Typography.Title>
               <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-                Compare what AI says about your brand with evidence from the
-                web.
+                Compare what AI says about your brand with evidence from your
+                brand website.
               </Typography.Paragraph>
             </Flex>
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={openRunModal}
+              aria-haspopup="dialog"
+              aria-expanded={creating}
+              aria-controls="new-run-form"
+              aria-label="New run"
+            >
+              New run
+            </Button>
           </Flex>
           {state.error && (
             <Alert
               type="error"
               showIcon
-              title="Unable to complete the request"
-              description={state.error}
+              title={state.error}
               action={
-                <Button onClick={state.refresh} icon={<ReloadOutlined />}>
+                <Button
+                  size="small"
+                  onClick={state.refresh}
+                  icon={<ReloadOutlined />}
+                >
                   Retry
                 </Button>
               }
             />
           )}
-          <RunForm
-            capabilities={state.capabilities}
-            submitting={state.submitting}
-            onSubmit={state.createRun}
-          />
           <Row gutter={[token.marginLG, token.marginLG]} align="top">
             <Col xs={24} lg={7} xl={6}>
-              <Card
-                title="Run history"
-                extra={
-                  <Button
-                    type="text"
-                    icon={<ReloadOutlined />}
-                    aria-label="Refresh run history"
-                    onClick={state.refresh}
-                  />
-                }
-              >
-                {state.loading ? (
-                  <Skeleton active paragraph={{ rows: 4 }} />
-                ) : state.runs.length === 0 ? (
-                  <Empty
-                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description="Your saved runs will appear here."
-                  />
-                ) : (
-                  <Flex
-                    vertical
-                    gap={token.marginSM}
-                    className={styles.history}
-                  >
-                    {state.runs.map((run) => (
-                      <Button
-                        key={run.id}
-                        className={styles.historyButton}
-                        type={
-                          state.selectedId === run.id ? "primary" : "default"
-                        }
-                        aria-pressed={state.selectedId === run.id}
-                        onClick={() => state.setSelectedId(run.id)}
-                        style={{ padding: token.paddingSM, height: "auto" }}
-                      >
-                        <Flex vertical gap={token.marginXS} align="start">
-                          <Typography.Text strong style={{ color: "inherit" }}>
-                            {run.brandName}
-                          </Typography.Text>
-                          <Typography.Text style={{ color: "inherit" }}>
-                            {new Date(run.createdAt).toLocaleString()}
-                          </Typography.Text>
-                          <StatusTag status={run.status} />
-                        </Flex>
-                      </Button>
-                    ))}
-                  </Flex>
-                )}
-              </Card>
+              <RunSidebar
+                runs={state.runs}
+                run={selectedRun}
+                selectedId={state.selectedId}
+                capabilities={state.capabilities}
+                loading={state.loading}
+                onSelect={(id) => {
+                  state.setSelectedId(id);
+                  setCreating(false);
+                }}
+                onRefresh={state.refresh}
+              />
             </Col>
             <Col xs={24} lg={17} xl={18}>
-              {state.detail && state.detail.id === state.selectedId ? (
-                <RunResults
-                  run={state.detail}
-                  savingClaims={state.savingClaims}
-                  onOverride={state.updateClaim}
-                />
-              ) : state.selectedId ? (
-                <Card aria-label="Loading selected run">
-                  <Skeleton active paragraph={{ rows: 8 }} />
-                </Card>
-              ) : (
-                <Card>
-                  <Empty description="Create a run to see provider responses, brand claims, and supporting evidence." />
-                </Card>
-              )}
+              <section aria-label="Run results" className={styles.results}>
+                {selectedRun ? (
+                  <RunResults
+                    run={selectedRun}
+                    savingClaims={state.savingClaims}
+                    onOverride={state.updateClaim}
+                  />
+                ) : state.detailError ? (
+                  <Card>
+                    <Empty description="This run could not be loaded. Use Retry to try again." />
+                  </Card>
+                ) : state.selectedId || state.loading ? (
+                  <Card aria-label="Loading selected run">
+                    <Skeleton active paragraph={{ rows: 8 }} />
+                  </Card>
+                ) : (
+                  <Card>
+                    <Empty description="Create a run to see provider responses, brand claims, and supporting evidence." />
+                  </Card>
+                )}
+              </section>
             </Col>
           </Row>
         </Flex>
       </main>
+      <Modal
+        title="New visibility run"
+        open={creating}
+        onCancel={closeRunModal}
+        footer={null}
+        width={token.screenLG}
+        centered
+        closable={{ disabled: state.submitting }}
+        mask={{ closable: !state.submitting }}
+        keyboard={!state.submitting}
+        styles={{
+          body: {
+            maxHeight: "75dvh",
+            overflowY: "auto",
+            paddingBlockStart: token.paddingSM,
+          },
+        }}
+      >
+        <Flex vertical gap={token.margin}>
+          <RunForm
+            key={formVersion}
+            capabilities={state.capabilities}
+            submitting={state.submitting}
+            onCancel={closeRunModal}
+            submissionError={state.creationError}
+            onSubmit={async (input) => {
+              if (await state.createRun(input)) {
+                resetDraftOnOpenRef.current = true;
+                setCreating(false);
+              }
+            }}
+          />
+        </Flex>
+      </Modal>
     </div>
   );
 }

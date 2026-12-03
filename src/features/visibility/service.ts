@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { getPrisma } from "@/lib/prisma";
 import { collectSnapshots } from "./snapshots";
+import { scopeResponse } from "./evidence-scope";
 import { analyseRun } from "./analysis";
 import { executeProviderPrompts } from "./providers";
 import { saveAnalysis, saveResponse, toJson } from "./repository";
@@ -48,7 +49,7 @@ export async function processNextRun(): Promise<boolean> {
           provider,
           input.prompts,
           async (response) => {
-            await saveResponse(run.id, response);
+            await saveResponse(run.id, scopeResponse(response, input.brandUrl));
           },
           {
             onBatchStarted: async (reference) => {
@@ -56,7 +57,8 @@ export async function processNextRun(): Promise<boolean> {
             },
           },
         );
-        for (const response of results) await saveResponse(run.id, response);
+        for (const response of results)
+          await saveResponse(run.id, scopeResponse(response, input.brandUrl));
         durations[provider] = Date.now() - started;
         // PostgreSQL merges individual keys atomically when providers finish together.
         await db.$executeRaw`UPDATE "VisibilityRun" SET "providerDurations" = "providerDurations" || ${JSON.stringify({ [provider]: durations[provider] })}::jsonb WHERE "id" = ${run.id}`;
@@ -64,7 +66,7 @@ export async function processNextRun(): Promise<boolean> {
     );
     const responses = (
       await db.providerResult.findMany({ where: { runId: run.id } })
-    ).map((row) => row.data as ProviderResponse);
+    ).map((row) => scopeResponse(row.data as ProviderResponse, input.brandUrl));
     const successful = responses.filter(
       (response) => response.status === "succeeded",
     );
@@ -79,10 +81,10 @@ export async function processNextRun(): Promise<boolean> {
       });
       return true;
     }
-    const snapshots = await collectSnapshots([
+    const snapshots = await collectSnapshots(
+      [input.brandUrl, ...successful.flatMap((response) => response.citations)],
       input.brandUrl,
-      ...successful.flatMap((response) => response.citations),
-    ]);
+    );
     for (const snapshot of snapshots) {
       const urlHash = createHash("sha256").update(snapshot.url).digest("hex");
       await db.websiteSnapshot.upsert({

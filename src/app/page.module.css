@@ -6,15 +6,17 @@
   margin-inline: auto;
 }
 
-.history {
-  width: 100%;
+.sidebar,
+.results {
+  min-width: 0;
 }
 
-.historyButton {
-  text-align: left;
-  white-space: normal;
-  height: auto;
-  width: 100%;
+.wrapAnywhere {
+  overflow-wrap: anywhere;
+}
+
+.promptList {
+  list-style-position: outside;
 }
 
 .quote {
@@ -25,6 +27,100 @@
 .response {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.markdown {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.markdown > :first-child {
+  margin-block-start: 0;
+}
+
+.markdown > :last-child {
+  margin-block-end: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown pre,
+.markdown blockquote,
+.markdownTable {
+  margin-block: 0 var(--markdown-space);
+}
+
+.markdown ul,
+.markdown ol {
+  padding-inline-start: var(--markdown-indent);
+}
+
+.markdown li > ul,
+.markdown li > ol {
+  margin-block-end: 0;
+}
+
+.markdown li + li {
+  margin-block-start: var(--markdown-small-space);
+}
+
+.markdown code,
+.markdown pre {
+  font-family: var(--markdown-code-font);
+  background: var(--markdown-background);
+  border-radius: var(--markdown-radius);
+}
+
+.markdown :not(pre) > code {
+  padding-inline: var(--markdown-small-space);
+}
+
+.markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+  padding: var(--markdown-space);
+  white-space: pre;
+}
+
+.markdown pre code {
+  padding: 0;
+  background: none;
+}
+
+.markdown blockquote {
+  margin-inline: 0;
+  padding-inline-start: var(--markdown-space);
+  border-inline-start: var(--markdown-strong-line-width) solid
+    var(--markdown-border);
+  color: var(--markdown-muted);
+}
+
+.markdown hr {
+  border: 0;
+  border-block-start: var(--markdown-line-width) solid var(--markdown-border);
+  margin-block: var(--markdown-space);
+}
+
+.markdownTable {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.markdownTable table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.markdownTable th,
+.markdownTable td {
+  border: var(--markdown-line-width) solid var(--markdown-border);
+  padding: var(--markdown-small-space) var(--markdown-space);
+  overflow-wrap: normal;
+}
+
+.markdownTable th {
+  background: var(--markdown-background);
 }
 
 .numeric {

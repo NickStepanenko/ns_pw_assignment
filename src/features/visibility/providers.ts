@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createGoogleVertex } from "@ai-sdk/google-vertex";
-import { createGoogleVertexAnthropic } from "@ai-sdk/google-vertex/anthropic";
+import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createPerplexity } from "@ai-sdk/perplexity";
-import { GoogleAuth } from "google-auth-library";
 import {
   APICallError,
   experimental_cancelBatch as cancelBatch,
@@ -22,10 +21,14 @@ import {
   type ProviderCapability,
   type ProviderId,
   type ProviderResponse,
+  type ProviderSource,
   type Usage,
 } from "./types";
 
 import { createVertexBatchProvider } from "./vertex-batch";
+import { estimateStoredUsage } from "./pricing";
+
+type Source = Awaited<ReturnType<typeof generateText>>["sources"][number];
 
 class ConfigurationError extends Error {}
 
@@ -51,52 +54,56 @@ function timeoutMs(name: string, fallback: number) {
 }
 
 export function normalizeUsage(
-  usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number };
+  },
   prefix: string,
+  model = process.env[`${prefix.replace(/_BATCH$/, "")}_MODEL`] ?? "",
 ): Usage {
   const inputTokens = usage.inputTokens ?? null;
   const outputTokens = usage.outputTokens ?? null;
-  const inputRate = configuredNumber(`${prefix}_INPUT_USD_PER_MILLION`);
-  const outputRate = configuredNumber(`${prefix}_OUTPUT_USD_PER_MILLION`);
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens:
-      usage.totalTokens ??
-      (inputTokens !== null && outputTokens !== null
-        ? inputTokens + outputTokens
-        : null),
-    estimatedCost:
-      inputTokens !== null &&
-      outputTokens !== null &&
-      inputRate !== null &&
-      outputRate !== null
-        ? (inputTokens * inputRate + outputTokens * outputRate) / 1_000_000
-        : null,
-  };
+  return estimateStoredUsage(
+    {
+      inputTokens,
+      outputTokens,
+      totalTokens:
+        usage.totalTokens ??
+        (inputTokens !== null && outputTokens !== null
+          ? inputTokens + outputTokens
+          : null),
+      ...(usage.inputTokenDetails
+        ? {
+            cachedInputTokens: usage.inputTokenDetails.cacheReadTokens ?? null,
+            cacheWriteInputTokens:
+              usage.inputTokenDetails.cacheWriteTokens ?? null,
+          }
+        : {}),
+      estimatedCost: null,
+    },
+    prefix,
+    model,
+    {
+      location:
+        prefix === "GEMINI_BATCH"
+          ? process.env.VERTEX_BATCH_LOCATION ||
+            process.env.GOOGLE_VERTEX_LOCATION
+          : process.env.GOOGLE_VERTEX_LOCATION,
+    },
+  );
 }
 
 function modelId(provider: ProviderId) {
   const defaults: Record<ProviderId, string> = {
     chatgpt: "gpt-6-luna",
-    claude: "claude-sonnet-4-5@20250929",
-    gemini: "gemini-2.5-flash",
+    claude: "claude-sonnet-5-5",
+    gemini: "gemini-3.8-flash",
     perplexity: "low",
   };
   return (
     process.env[`${provider.toUpperCase()}_MODEL`]?.trim() || defaults[provider]
-  );
-}
-
-function usesDirectOpenAI() {
-  const route = process.env.CHATGPT_ROUTE || "auto";
-  return (
-    route === "openai" ||
-    (route === "auto" &&
-      !(
-        process.env.VERTEX_OPENAI_ENABLED === "true" &&
-        process.env.GOOGLE_VERTEX_PROJECT?.trim()
-      ))
   );
 }
 
@@ -105,33 +112,26 @@ export function getProviderCapabilities(): ProviderCapability[] {
     process.env.GOOGLE_VERTEX_PROJECT?.trim() &&
     process.env.GOOGLE_VERTEX_LOCATION?.trim(),
   );
-  const directOpenAI = usesDirectOpenAI();
   return PROVIDERS.map((id) => {
     const base = { id, model: modelId(id) };
     switch (id) {
       case "chatgpt":
         return {
           ...base,
-          configured: directOpenAI
-            ? Boolean(process.env.OPENAI_API_KEY?.trim())
-            : vertexConfigured && process.env.VERTEX_OPENAI_ENABLED === "true",
-          route: directOpenAI
-            ? "OpenAI direct"
-            : "Vertex AI · OpenAI private preview",
-          search: directOpenAI,
-          batch: directOpenAI,
-          note: directOpenAI
-            ? "Native web search; asynchronous native batches when BATCH_MODE=auto."
-            : "Requires approved Google Cloud OpenAI access and ADC. Hosted search and batch are unavailable on this route.",
+          configured: Boolean(process.env.OPENAI_API_KEY?.trim()),
+          route: "OpenAI direct",
+          search: true,
+          batch: true,
+          note: "Uses OPENAI_API_KEY. Native web search and asynchronous batches are supported.",
         };
       case "claude":
         return {
           ...base,
-          configured: vertexConfigured,
-          route: "Vertex AI · Anthropic",
+          configured: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+          route: "Anthropic direct",
           search: true,
-          batch: Boolean(process.env.VERTEX_BATCH_BUCKET?.trim()),
-          note: "Web search enabled. Native Vertex batches require VERTEX_BATCH_BUCKET and a regional VERTEX_BATCH_LOCATION; otherwise independent online requests.",
+          batch: true,
+          note: "Uses ANTHROPIC_API_KEY. Native web search and Anthropic Message Batches are supported.",
         };
       case "gemini":
         return {
@@ -171,68 +171,31 @@ type ExecutionOptions = {
   }) => Promise<void>;
 };
 
-async function openAIProvider() {
-  if (usesDirectOpenAI()) {
-    if (!process.env.OPENAI_API_KEY?.trim())
-      throw new ConfigurationError(
-        "Set OPENAI_API_KEY for the selected direct OpenAI route.",
-      );
-    return createOpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  }
-  if (
-    process.env.CHATGPT_ROUTE &&
-    !["vertex", "auto"].includes(process.env.CHATGPT_ROUTE)
-  )
+function openAIProvider() {
+  if (!process.env.OPENAI_API_KEY?.trim())
     throw new ConfigurationError(
-      "CHATGPT_ROUTE must be auto, vertex, or openai.",
+      "Set OPENAI_API_KEY for ChatGPT and final analysis.",
     );
-  if (
-    process.env.VERTEX_OPENAI_ENABLED !== "true" ||
-    !process.env.GOOGLE_VERTEX_PROJECT?.trim()
-  ) {
-    throw new ConfigurationError(
-      "Configure GOOGLE_VERTEX_PROJECT and set VERTEX_OPENAI_ENABLED=true after obtaining Google Cloud OpenAI preview access, or explicitly select CHATGPT_ROUTE=openai.",
-    );
-  }
-  const project = process.env.GOOGLE_VERTEX_PROJECT;
-  const auth = new GoogleAuth({
-    scopes: ["https://www.googleapis.com/auth/cloud-platform"],
-  });
-  return createOpenAI({
-    baseURL: `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(project)}/locations/global/publishers/openai/v1`,
-    apiKey: async () => {
-      const token = await auth.getAccessToken();
-      if (!token)
-        throw new ConfigurationError(
-          "Google Application Default Credentials could not supply an access token.",
-        );
-      return token;
-    },
-  });
+  return createOpenAI({ apiKey: process.env.OPENAI_API_KEY });
 }
 
 export async function getAnalysisModel(): Promise<{
   model: LanguageModel;
   modelId: string;
 }> {
-  const provider = await openAIProvider();
+  const provider = openAIProvider();
   const id = process.env.ANALYSIS_MODEL?.trim() || modelId("chatgpt");
   return { model: provider(id), modelId: id };
 }
 
-function vertexBatch(provider: "gemini" | "claude") {
+function vertexBatch() {
   const bucket = process.env.VERTEX_BATCH_BUCKET?.trim();
   if (!bucket || process.env.BATCH_MODE === "off") return undefined;
   const location =
     process.env.VERTEX_BATCH_LOCATION?.trim() ||
     process.env.GOOGLE_VERTEX_LOCATION ||
     "global";
-  if (provider === "claude" && location === "global")
-    throw new ConfigurationError(
-      "Claude batches require a regional VERTEX_BATCH_LOCATION, such as an enabled Claude region.",
-    );
   return createVertexBatchProvider({
-    provider,
     bucket,
     project: process.env.GOOGLE_VERTEX_PROJECT!,
     location,
@@ -251,14 +214,12 @@ async function resolveProvider(
     );
   const id = modelId(provider);
   if (provider === "chatgpt") {
-    const openai = await openAIProvider();
-    return usesDirectOpenAI()
-      ? {
-          model: openai(id),
-          tools: { web_search: openai.tools.webSearch({}) },
-          batchProvider: openai,
-        }
-      : { model: openai(id) };
+    const openai = openAIProvider();
+    return {
+      model: openai(id),
+      tools: { web_search: openai.tools.webSearch({}) },
+      batchProvider: openai,
+    };
   }
   const settings = {
     project: process.env.GOOGLE_VERTEX_PROJECT,
@@ -269,15 +230,17 @@ async function resolveProvider(
     return {
       model: vertex(id),
       tools: { google_search: vertex.tools.googleSearch({}) },
-      batchProvider: vertexBatch(provider),
+      batchProvider: vertexBatch(),
     };
   }
   if (provider === "claude") {
-    const vertex = createGoogleVertexAnthropic(settings);
+    const anthropic = createAnthropic({
+      apiKey: process.env.ANTHROPIC_API_KEY,
+    });
     return {
-      model: vertex(id),
-      tools: { web_search: vertex.tools.webSearch_20250305({ maxUses: 5 }) },
-      batchProvider: vertexBatch(provider),
+      model: anthropic(id),
+      tools: { web_search: anthropic.tools.webSearch_20250305({ maxUses: 5 }) },
+      batchProvider: anthropic,
     };
   }
   const perplexity = createPerplexity({
@@ -303,6 +266,105 @@ function safeError(error: unknown): string {
   return "The provider request failed. Check credentials, model availability, and network access. Other provider responses are retained.";
 }
 
+function validatedSourceUrl(candidate: string | undefined) {
+  if (!candidate || candidate.length > 2048) return;
+  try {
+    const url = new URL(candidate);
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password
+    )
+      return;
+    return url;
+  } catch {
+    /* Invalid citations cannot become links or fetch targets. */
+  }
+}
+
+function sourcesFrom(sources: readonly Source[], provider: ProviderId) {
+  const references = new Map<string, ProviderSource>();
+  for (const source of sources) {
+    if (source.sourceType !== "url") continue;
+    const url = validatedSourceUrl(source.url);
+    if (
+      !url ||
+      !source.id ||
+      source.id.length > 512 ||
+      /\p{Cc}/u.test(source.id)
+    )
+      continue;
+    const resultId = source.providerMetadata?.perplexity?.resultId;
+    const reference: ProviderSource = {
+      id: source.id,
+      url: url.href,
+      ...(source.title &&
+      source.title.length <= 1024 &&
+      !/\p{Cc}/u.test(source.title)
+        ? { title: source.title }
+        : {}),
+      // Only Perplexity's explicit result ID establishes a [web:n] mapping.
+      // Other providers' generated source IDs are not inline reference IDs.
+      ...(provider === "perplexity" &&
+      typeof resultId === "number" &&
+      Number.isSafeInteger(resultId) &&
+      resultId >= 0
+        ? { marker: `[web:${resultId}]` }
+        : {}),
+    };
+    references.set(JSON.stringify(reference), reference);
+  }
+  return [...references.values()];
+}
+
+function perplexitySearchSources(body: unknown): Source[] {
+  if (
+    !body ||
+    typeof body !== "object" ||
+    !("output" in body) ||
+    !Array.isArray(body.output)
+  )
+    return [];
+  const sources: Source[] = [];
+  const output: unknown[] = body.output;
+  for (const item of output) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      !("type" in item) ||
+      item.type !== "search_results" ||
+      !("results" in item) ||
+      !Array.isArray(item.results)
+    )
+      continue;
+    const results: unknown[] = item.results;
+    for (const result of results) {
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !("id" in result) ||
+        typeof result.id !== "number" ||
+        !Number.isSafeInteger(result.id) ||
+        result.id < 0 ||
+        !("url" in result) ||
+        typeof result.url !== "string"
+      )
+        continue;
+      sources.push({
+        type: "source",
+        sourceType: "url",
+        id: String(result.id),
+        url: result.url,
+        ...("title" in result && typeof result.title === "string"
+          ? { title: result.title }
+          : {}),
+        providerMetadata: { perplexity: { resultId: result.id } },
+      });
+    }
+  }
+  return sources;
+}
+
 function citationsFrom(
   sources: ReadonlyArray<{ sourceType?: string; url?: string }>,
   text: string,
@@ -318,20 +380,10 @@ function citationsFrom(
   ];
   const urls = new Set<string>();
   for (const candidate of candidates) {
-    if (!candidate || candidate.length > 2048) continue;
-    try {
-      const url = new URL(candidate);
-      if (
-        !["http:", "https:"].includes(url.protocol) ||
-        url.username ||
-        url.password
-      )
-        continue;
-      url.hash = "";
-      urls.add(url.href);
-    } catch {
-      /* Invalid citations cannot become fetch targets. */
-    }
+    const url = validatedSourceUrl(candidate);
+    if (!url) continue;
+    url.hash = "";
+    urls.add(url.href);
   }
   return [...urls];
 }
@@ -349,6 +401,7 @@ function responseBase(
     status: "failed",
     text: "",
     citations: [],
+    sources: [],
     durationMs: 0,
     usage: emptyUsage(),
     error: null,
@@ -371,6 +424,7 @@ export async function executeProvider(
       model: resolved.model,
       prompt,
       tools: resolved.tools,
+      include: provider === "perplexity" ? { responseBody: true } : undefined,
       maxOutputTokens: 4096,
       maxRetries: 0,
       abortSignal: AbortSignal.timeout(
@@ -383,7 +437,11 @@ export async function executeProvider(
             ? { perplexity: { tools: [{ type: "web_search" }], max_steps: 5 } }
             : undefined,
     });
-    const usage = normalizeUsage(result.totalUsage, provider.toUpperCase());
+    const usage = normalizeUsage(
+      result.usage,
+      provider.toUpperCase(),
+      response.model,
+    );
     const reportedCost = result.providerMetadata?.perplexity?.cost;
     if (
       reportedCost &&
@@ -391,14 +449,34 @@ export async function executeProvider(
       "totalCost" in reportedCost &&
       "currency" in reportedCost &&
       typeof reportedCost.totalCost === "number" &&
+      Number.isFinite(reportedCost.totalCost) &&
+      reportedCost.totalCost >= 0 &&
       reportedCost.currency === "USD"
-    )
+    ) {
       usage.estimatedCost = reportedCost.totalCost;
+      usage.costSource = "provider";
+      usage.costNote = "Cost reported by Perplexity in USD.";
+    }
+    // The Perplexity SDK deduplicates search results by URL. Retain any other
+    // explicit result IDs for that URL so their [web:n] markers still resolve.
+    // Only the narrow source fields leave this boundary; raw bodies are not saved.
+    const sources = sourcesFrom(
+      [
+        ...result.sources,
+        ...(provider === "perplexity"
+          ? result.steps.flatMap((step) =>
+              perplexitySearchSources(step.response.body),
+            )
+          : []),
+      ],
+      provider,
+    );
     return {
       ...response,
       status: "succeeded",
       text: result.text,
       citations: citationsFrom(result.sources, result.text),
+      sources,
       usage,
       durationMs: Date.now() - started,
     };
@@ -462,17 +540,17 @@ async function executeNativeBatch(
       if (!request || received.has(item.id)) continue;
       let response = { ...request, durationMs: Date.now() - started };
       if (item.type === "text" && item.status === "succeeded") {
+        const sources = item.content.filter((part) => part.type === "source");
         response = {
           ...response,
           status: "succeeded",
           text: item.text,
-          citations: citationsFrom(
-            item.content.filter((part) => part.type === "source"),
-            item.text,
-          ),
+          citations: citationsFrom(sources, item.text),
+          sources: sourcesFrom(sources, provider),
           usage: normalizeUsage(
             item.usage ?? {},
             `${provider.toUpperCase()}_BATCH`,
+            request.model,
           ),
         };
       } else {
@@ -500,7 +578,8 @@ async function executeNativeBatch(
         prompt: request.prompt,
         maxOutputTokens: 4096,
         tools: resolved.tools,
-        providerOptions: { openai: { store: false } },
+        providerOptions:
+          provider === "chatgpt" ? { openai: { store: false } } : undefined,
       })),
       abortSignal: AbortSignal.timeout(30_000),
     });

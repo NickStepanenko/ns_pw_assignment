@@ -7,7 +7,6 @@ import {
   Descriptions,
   Empty,
   Flex,
-  Progress,
   Row,
   Space,
   Spin,
@@ -17,6 +16,7 @@ import {
   Tag,
   theme,
   Typography,
+  Tooltip,
 } from "antd";
 import type { TableProps } from "antd";
 import {
@@ -24,16 +24,25 @@ import {
   getClaimScore,
   getProviderScores,
 } from "../scoring";
-import type { Claim, ProviderId, RunDetail, Verdict } from "../types";
+import type {
+  Claim,
+  PageSnapshot,
+  ProviderId,
+  RunDetail,
+  Verdict,
+} from "../types";
 import styles from "@/app/page.module.css";
 import {
   formatDuration,
   formatNumber,
   ProviderTag,
   SafeLink,
-  StatusTag,
   sumKnown,
 } from "./presentation";
+
+import { RunNotices } from "./run-notices";
+import { ResponseMarkdown } from "./response-markdown";
+import { ResponseSources } from "./response-sources";
 
 type ProviderMetric = {
   provider: ProviderId;
@@ -46,6 +55,8 @@ type ProviderMetric = {
   score: number | null;
   confirmed: number | null;
   mentions: number;
+  claimStatus: string;
+  costNote: string;
 };
 const verdictLabels: Record<Verdict, string> = {
   Supports: "Supports · 100%",
@@ -53,6 +64,23 @@ const verdictLabels: Record<Verdict, string> = {
   Mixed: "Mixed · 30%",
   "Nothing relevant": "Nothing relevant · 0%",
 };
+
+// Persisted outputs may contain exact duplicates. Set-like lists display each
+// item once, and JSON tuple keys cannot collide through separator characters.
+function uniqueEntries<T>(items: readonly T[], keyFor: (item: T) => string) {
+  return [...new Map(items.map((item) => [keyFor(item), item])).entries()];
+}
+
+function headingEntries(headings: PageSnapshot["headings"]) {
+  const occurrences = new Map<string, number>();
+  return headings.map((heading) => {
+    const identity = JSON.stringify([heading.level, heading.text]);
+    const occurrence = occurrences.get(identity) ?? 0;
+    occurrences.set(identity, occurrence + 1);
+    // Repeated headings are real page content and retain their document order.
+    return { ...heading, key: JSON.stringify([identity, occurrence]) };
+  });
+}
 
 function ClaimDetails({
   claim,
@@ -126,7 +154,7 @@ function ClaimDetails({
               <Typography.Text>
                 These brand pages contain conflicting evidence and need review.
               </Typography.Text>
-              {claim.needsUpdateUrls.map((url) => (
+              {[...new Set(claim.needsUpdateUrls)].map((url) => (
                 <SafeLink key={url} url={url} />
               ))}
             </Space>
@@ -142,11 +170,18 @@ function ClaimDetails({
           not establish that a claim is false.
         </Typography.Text>
       ) : (
-        claim.evidence.map((evidence) => (
+        uniqueEntries(claim.evidence, (evidence) =>
+          JSON.stringify([
+            evidence.url,
+            evidence.verdict,
+            evidence.quote,
+            evidence.verified,
+          ]),
+        ).map(([key, evidence]) => (
           <Flex
             vertical
             gap={token.marginXS}
-            key={`${evidence.url}-${evidence.verdict}-${evidence.quote}`}
+            key={key}
             style={{
               borderInlineStart: `${token.lineWidthBold}px solid ${token.colorBorder}`,
               paddingInlineStart: token.padding,
@@ -171,12 +206,14 @@ function ClaimDetails({
             label: `Provider mentions (${getClaimMentionCount(claim)})`,
             children: (
               <Flex vertical gap={token.margin}>
-                {claim.mentions.map((mention) => (
-                  <Flex
-                    vertical
-                    key={`${mention.responseId}-${mention.quote}-${mention.citedUrl}`}
-                    gap={token.marginXS}
-                  >
+                {uniqueEntries(claim.mentions, (mention) =>
+                  JSON.stringify([
+                    mention.responseId,
+                    mention.quote,
+                    mention.citedUrl,
+                  ]),
+                ).map(([key, mention]) => (
+                  <Flex vertical key={key} gap={token.marginXS}>
                     <Space wrap>
                       <ProviderTag provider={mention.provider} />
                       <Typography.Text type="secondary">
@@ -209,9 +246,12 @@ export function RunResults({
 }) {
   const { token } = theme.useToken();
   const claims = run.analysis?.claims ?? [];
+  const pageSnapshots = uniqueEntries(
+    run.snapshots,
+    (snapshot) => snapshot.url,
+  );
   const scores = getProviderScores(claims, run.responses);
   const active = run.status === "running" || run.status === "queued";
-  const expectedRequests = run.prompts.length * run.providers.length;
   const usage = [
     ...run.responses.map((response) => response.usage),
     ...(run.analysis ? [run.analysis.usage] : []),
@@ -223,6 +263,14 @@ export function RunResults({
       (response) => response.provider === provider,
     );
     const score = scores.find((score) => score.provider === provider);
+    const coverage = run.analysis?.responseCoverage?.filter(
+      (item) => item.provider === provider,
+    );
+    const claimStatus = !run.analysis
+      ? "Not analysed"
+      : coverage?.some((item) => item.status === "incomplete")
+        ? "Extraction incomplete"
+        : "No claims extracted";
     return {
       provider,
       duration: run.providerDurationsMs?.[provider] ?? null,
@@ -237,6 +285,16 @@ export function RunResults({
       score: score?.score ?? null,
       confirmed: score?.confirmedPercentage ?? null,
       mentions: score?.mentions ?? 0,
+      claimStatus,
+      costNote:
+        [
+          ...new Set(
+            responses
+              .map((response) => response.usage.costNote)
+              .filter(Boolean),
+          ),
+        ].join(" ") ||
+        "Token estimate; provider search and tool charges may be additional.",
     };
   });
   const columns: TableProps<ProviderMetric>["columns"] = [
@@ -272,42 +330,39 @@ export function RunResults({
     {
       title: "Est. cost (USD)",
       key: "cost",
-      render: (_, row) =>
-        row.cost === null ? "Unavailable" : `$${row.cost.toFixed(5)}`,
+      render: (_, row) => (
+        <Tooltip title={row.costNote}>
+          <Typography.Text>
+            {row.cost === null ? "Unavailable" : `$${row.cost.toFixed(5)}`}
+          </Typography.Text>
+        </Tooltip>
+      ),
     },
     {
       title: "Accuracy score",
       key: "score",
       render: (_, row) =>
-        row.score === null ? "No claims" : `${row.score.toFixed(1)}%`,
+        row.score === null ? row.claimStatus : `${row.score.toFixed(1)}%`,
     },
     {
       title: "Confirmed mentions",
       key: "confirmed",
       render: (_, row) =>
         row.confirmed === null
-          ? "No claims"
+          ? row.claimStatus
           : `${row.confirmed.toFixed(1)}% of ${row.mentions}`,
     },
   ];
 
   const findings = (
     <Flex vertical gap={token.marginLG}>
-      {run.analysis?.error && (
-        <Alert
-          type="warning"
-          showIcon
-          title="Analysis notice"
-          description={run.analysis.error}
-        />
-      )}
       {!run.analysis ? (
         active ? (
           <Flex align="center" gap={token.margin}>
             <Spin />
             <Typography.Text>
-              Collecting provider responses and website evidence. Analysis will
-              appear here.
+              Collecting responses and brand website evidence. Results update
+              automatically while this run is active.
             </Typography.Text>
           </Flex>
         ) : (
@@ -335,7 +390,7 @@ export function RunResults({
             confirmed mentions are shown separately.
           </Typography.Text>
           {claims.length === 0 ? (
-            <Empty description="No checkable claims about this brand were identified." />
+            <Empty description="No verified claim mentions were extracted. Review the responses and run notices for extraction details." />
           ) : (
             <Collapse
               items={claims.map((claim) => ({
@@ -365,12 +420,10 @@ export function RunResults({
             </Typography.Text>
           ) : (
             <Flex vertical gap={token.marginLG}>
-              {run.analysis.recommendations.map((recommendation) => (
-                <Flex
-                  vertical
-                  gap={token.marginXS}
-                  key={`${recommendation.title}-${recommendation.description}`}
-                >
+              {uniqueEntries(run.analysis.recommendations, (recommendation) =>
+                JSON.stringify(recommendation),
+              ).map(([key, recommendation]) => (
+                <Flex vertical gap={token.marginXS} key={key}>
                   <Space wrap>
                     <Tag
                       color={
@@ -391,7 +444,7 @@ export function RunResults({
                     {recommendation.description}
                   </Typography.Paragraph>
                   <Space orientation="vertical" size={0}>
-                    {recommendation.evidenceUrls.map((url) => (
+                    {[...new Set(recommendation.evidenceUrls)].map((url) => (
                       <SafeLink key={url} url={url} />
                     ))}
                   </Space>
@@ -446,6 +499,24 @@ export function RunResults({
                     children: formatNumber(response.usage.totalTokens),
                   },
                   {
+                    key: "cost",
+                    label: "Estimated cost",
+                    children: (
+                      <Tooltip
+                        title={
+                          response.usage.costNote ||
+                          "Token estimate; provider search and tool charges may be additional."
+                        }
+                      >
+                        <Typography.Text>
+                          {response.usage.estimatedCost === null
+                            ? "Unavailable"
+                            : `$${response.usage.estimatedCost.toFixed(5)}`}
+                        </Typography.Text>
+                      </Tooltip>
+                    ),
+                  },
+                  {
                     key: "search",
                     label: "Web search",
                     children: response.searchEnabled
@@ -462,17 +533,12 @@ export function RunResults({
                   description={response.error}
                 />
               )}
-              <Typography.Paragraph className={styles.response}>
-                {response.text || "No response text."}
-              </Typography.Paragraph>
-              {response.citations.length > 0 && (
-                <Space orientation="vertical">
-                  <Typography.Text strong>Cited sources</Typography.Text>
-                  {response.citations.map((url) => (
-                    <SafeLink key={url} url={url} />
-                  ))}
-                </Space>
-              )}
+              <ResponseMarkdown
+                text={response.text}
+                sources={response.sources}
+                brandUrl={run.brandUrl}
+              />
+              <ResponseSources response={response} brandUrl={run.brandUrl} />
             </Flex>
           ),
         }))}
@@ -480,12 +546,12 @@ export function RunResults({
     );
 
   const snapshots =
-    run.snapshots.length === 0 ? (
+    pageSnapshots.length === 0 ? (
       <Empty description="No website snapshots have been collected yet." />
     ) : (
       <Collapse
-        items={run.snapshots.map((snapshot) => ({
-          key: snapshot.url,
+        items={pageSnapshots.map(([key, snapshot]) => ({
+          key,
           label: (
             <Space wrap>
               <Typography.Text>
@@ -540,10 +606,8 @@ export function RunResults({
                     label: "Headings",
                     children: (
                       <Space orientation="vertical" size={0}>
-                        {snapshot.headings.map((heading) => (
-                          <Typography.Text
-                            key={`${heading.level}-${heading.text}`}
-                          >
+                        {headingEntries(snapshot.headings).map((heading) => (
+                          <Typography.Text key={heading.key}>
                             H{heading.level}: {heading.text}
                           </Typography.Text>
                         ))}
@@ -579,7 +643,7 @@ export function RunResults({
                     label: "Internal links",
                     children: (
                       <Space orientation="vertical" size={0}>
-                        {snapshot.internalLinks.map((url) => (
+                        {[...new Set(snapshot.internalLinks)].map((url) => (
                           <SafeLink key={url} url={url} />
                         ))}
                       </Space>
@@ -608,87 +672,9 @@ export function RunResults({
     );
 
   return (
-    <Card
-      title={
-        <Flex vertical gap={token.marginXXS}>
-          <Typography.Title level={4} style={{ margin: 0 }}>
-            {run.brandName}
-          </Typography.Title>
-          <SafeLink url={run.brandUrl} />
-        </Flex>
-      }
-      extra={<StatusTag status={run.status} />}
-    >
+    <Card title="Results">
       <Flex vertical gap={token.marginLG}>
-        <Typography.Text type="secondary">
-          {new Date(run.createdAt).toLocaleString()} · {run.prompts.length}{" "}
-          prompts · {run.providers.length} providers
-        </Typography.Text>
-        {run.error && (
-          <Alert
-            type="error"
-            showIcon
-            title="Run notice"
-            description={run.error}
-          />
-        )}
-        {active && (
-          <Alert
-            type="info"
-            showIcon
-            title={run.status === "queued" ? "Run queued" : "Run in progress"}
-            description={
-              <>
-                <Typography.Text>
-                  {run.responses.length}/{expectedRequests} provider responses
-                  saved. You can switch runs while this continues.
-                </Typography.Text>
-                <Progress
-                  percent={
-                    expectedRequests
-                      ? Math.round(
-                          (run.responses.length / expectedRequests) * 100,
-                        )
-                      : 0
-                  }
-                  status="active"
-                />
-              </>
-            }
-          />
-        )}
-        {Boolean(run.batchJobs?.length) && (
-          <Collapse
-            size="small"
-            items={[
-              {
-                key: "batch-jobs",
-                label: `Submitted batch jobs (${run.batchJobs?.length})`,
-                children: (
-                  <Flex vertical gap={token.margin}>
-                    {run.batchJobs?.map((job) => (
-                      <Flex
-                        key={`${job.provider}-${job.jobId}`}
-                        vertical
-                        gap={token.marginXS}
-                      >
-                        <Space wrap>
-                          <ProviderTag provider={job.provider} />
-                          <Typography.Text type="secondary">
-                            {job.route}
-                          </Typography.Text>
-                        </Space>
-                        <Typography.Text code copyable>
-                          {job.jobId}
-                        </Typography.Text>
-                      </Flex>
-                    ))}
-                  </Flex>
-                ),
-              },
-            ]}
-          />
-        )}
+        <RunNotices run={run} />
         <Row gutter={[token.marginLG, token.margin]} className={styles.numeric}>
           <Col xs={12} xl={6}>
             <Statistic
@@ -714,11 +700,11 @@ export function RunResults({
             <Statistic
               title="Page snapshots"
               value={
-                run.snapshots.filter(
-                  (snapshot) => snapshot.status === "succeeded",
+                pageSnapshots.filter(
+                  ([, snapshot]) => snapshot.status === "succeeded",
                 ).length
               }
-              suffix={`/ ${run.snapshots.length}`}
+              suffix={`/ ${pageSnapshots.length}`}
             />
           </Col>
         </Row>
@@ -748,7 +734,7 @@ export function RunResults({
             },
             {
               key: "snapshots",
-              label: `Website evidence (${run.snapshots.length})`,
+              label: `Website evidence (${pageSnapshots.length})`,
               children: snapshots,
             },
           ]}

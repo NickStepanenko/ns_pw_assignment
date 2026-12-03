@@ -7,7 +7,6 @@ type Configuration = {
   project: string;
   location: string;
   bucket: string;
-  provider: "gemini" | "claude";
 };
 type Transport = (url: string, init?: RequestInit) => Promise<Response>;
 const jobSchema = z.object({
@@ -22,7 +21,6 @@ const objectListSchema = z.object({
   nextPageToken: z.string().optional(),
 });
 const rowSchema = z.object({
-  custom_id: z.string().optional(),
   request: z.unknown(),
   response: z.unknown().optional(),
   status: z.unknown().optional(),
@@ -31,9 +29,6 @@ const textPart = z
   .object({
     text: z.string().optional(),
     thought: z.boolean().optional(),
-    citations: z
-      .array(z.object({ url: z.string().optional() }).passthrough())
-      .optional(),
   })
   .passthrough();
 const geminiSchema = z.object({
@@ -63,21 +58,11 @@ const geminiSchema = z.object({
       candidatesTokenCount: z.number().optional(),
       thoughtsTokenCount: z.number().optional(),
       totalTokenCount: z.number().optional(),
+      toolUsePromptTokenCount: z.number().optional(),
+      cachedContentTokenCount: z.number().optional(),
     })
     .optional(),
 });
-const claudeSchema = z.object({
-  content: z.array(textPart).default([]),
-  usage: z
-    .object({
-      input_tokens: z.number().optional(),
-      output_tokens: z.number().optional(),
-      cache_read_input_tokens: z.number().optional(),
-      cache_creation_input_tokens: z.number().optional(),
-    })
-    .optional(),
-});
-
 // A supplied bucket is required. This adapter never creates cloud infrastructure.
 export function createVertexBatchProvider(
   config: Configuration,
@@ -87,8 +72,6 @@ export function createVertexBatchProvider(
     throw new Error(
       "VERTEX_BATCH_BUCKET must be a bucket name without gs:// or a path.",
     );
-  if (config.provider === "claude" && config.location === "global")
-    throw new Error("Claude batch requires a regional VERTEX_BATCH_LOCATION.");
   const endpoint = `https://${config.location === "global" ? "" : `${config.location}-`}aiplatform.googleapis.com/v1`;
   const prefix = `visibility/${randomUUID()}`;
   let outputPrefix = `${prefix}/output/`;
@@ -164,21 +147,18 @@ export function createVertexBatchProvider(
             }),
           )
           .optional(),
-        messages: z.array(z.object({ content: z.string() })).optional(),
       })
       .safeParse(value);
     if (!parsed.success) return "";
     return (
       parsed.data.contents
         ?.flatMap((item) => item.parts.map((part) => part.text ?? ""))
-        .join("\n") ??
-      parsed.data.messages?.map((item) => item.content).join("\n") ??
-      ""
+        .join("\n") ?? ""
     );
   }
   return {
     specificationVersion: "v4",
-    provider: `vertex-${config.provider}-batch`,
+    provider: "vertex-gemini-batch",
     supportedUrls: {},
     doStartBatch: async ({ requests, abortSignal }) => {
       const rows = requests.map((entry) => {
@@ -194,32 +174,15 @@ export function createVertexBatchProvider(
           )
           .join("\n");
         inputs.set(entry.id, { prompt, consumed: false });
-        const native =
-          config.provider === "gemini"
-            ? {
-                contents: [{ role: "user", parts: [{ text: prompt }] }],
-                generationConfig: {
-                  maxOutputTokens: entry.options.maxOutputTokens ?? 4096,
-                },
-                tools: [{ googleSearch: {} }],
-              }
-            : {
-                anthropic_version: "vertex-2023-10-16",
-                messages: [{ role: "user", content: prompt }],
-                max_tokens: entry.options.maxOutputTokens ?? 4096,
-                tools: [
-                  {
-                    type: "web_search_20250305",
-                    name: "web_search",
-                    max_uses: 5,
-                  },
-                ],
-              };
-        return JSON.stringify(
-          config.provider === "claude"
-            ? { custom_id: entry.id, request: native }
-            : { request: native },
-        );
+        return JSON.stringify({
+          request: {
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              maxOutputTokens: entry.options.maxOutputTokens ?? 4096,
+            },
+            tools: [{ googleSearch: {} }],
+          },
+        });
       });
       const inputName = `${prefix}/input.jsonl`;
       await checked(
@@ -239,7 +202,7 @@ export function createVertexBatchProvider(
           signal: abortSignal,
           body: JSON.stringify({
             displayName: `visibility-${randomUUID()}`,
-            model: `publishers/${config.provider === "gemini" ? "google" : "anthropic"}/models/${requests[0].modelId}`,
+            model: `publishers/google/models/${requests[0].modelId}`,
             inputConfig: {
               instancesFormat: "jsonl",
               gcsSource: { uris: [`gs://${config.bucket}/${inputName}`] },
@@ -333,14 +296,10 @@ export function createVertexBatchProvider(
                 }
                 if (!parsed.success) continue;
                 const row = parsed.data;
-                const id =
-                  row.custom_id && inputs.has(row.custom_id)
-                    ? row.custom_id
-                    : [...inputs].find(
-                        ([, input]) =>
-                          !input.consumed &&
-                          input.prompt === promptFrom(row.request),
-                      )?.[0];
+                const id = [...inputs].find(
+                  ([, input]) =>
+                    !input.consumed && input.prompt === promptFrom(row.request),
+                )?.[0];
                 if (!id || inputs.get(id)?.consumed) continue;
                 inputs.get(id)!.consumed = true;
                 if (row.status && row.status !== "") {
@@ -352,18 +311,8 @@ export function createVertexBatchProvider(
                   });
                   continue;
                 }
-                const geminiResult =
-                  config.provider === "gemini"
-                    ? geminiSchema.safeParse(row.response)
-                    : null;
-                const claudeResult =
-                  config.provider === "claude"
-                    ? claudeSchema.safeParse(row.response)
-                    : null;
-                if (
-                  geminiResult?.success === false ||
-                  claudeResult?.success === false
-                ) {
+                const geminiResult = geminiSchema.safeParse(row.response);
+                if (!geminiResult.success) {
                   controller.enqueue({
                     type: "text",
                     id,
@@ -375,47 +324,36 @@ export function createVertexBatchProvider(
                   });
                   continue;
                 }
-                const gemini = geminiResult?.success ? geminiResult.data : null;
-                const claude = claudeResult?.success ? claudeResult.data : null;
-                const text = gemini
-                  ? gemini.candidates
-                      .flatMap(
-                        (candidate) =>
-                          candidate.content?.parts
-                            .filter((part) => !part.thought)
-                            .map((part) => part.text ?? "") ?? [],
-                      )
-                      .join("")
-                  : claude!.content.map((part) => part.text ?? "").join("");
-                const sources = gemini
-                  ? gemini.candidates.flatMap(
-                      (candidate) =>
-                        candidate.groundingMetadata?.groundingChunks?.flatMap(
-                          (chunk) => (chunk.web ? [chunk.web.uri] : []),
-                        ) ?? [],
-                    )
-                  : claude!.content.flatMap(
-                      (part) =>
-                        part.citations?.flatMap((citation) =>
-                          citation.url ? [citation.url] : [],
-                        ) ?? [],
-                    );
-                const inputTokens = gemini
-                  ? gemini.usageMetadata?.promptTokenCount
-                  : claude!.usage?.input_tokens === undefined
+                const gemini = geminiResult.data;
+                const text = gemini.candidates
+                  .flatMap(
+                    (candidate) =>
+                      candidate.content?.parts
+                        .filter((part) => !part.thought)
+                        .map((part) => part.text ?? "") ?? [],
+                  )
+                  .join("");
+                const sources = gemini.candidates.flatMap(
+                  (candidate) =>
+                    candidate.groundingMetadata?.groundingChunks?.flatMap(
+                      (chunk) => (chunk.web ? [chunk.web] : []),
+                    ) ?? [],
+                );
+                const metadata = gemini.usageMetadata;
+                const inputTokens =
+                  metadata?.promptTokenCount === undefined
                     ? undefined
-                    : claude!.usage.input_tokens +
-                      (claude!.usage.cache_read_input_tokens ?? 0) +
-                      (claude!.usage.cache_creation_input_tokens ?? 0);
-                const outputTokens = gemini
-                  ? gemini.usageMetadata?.totalTokenCount !== undefined &&
-                    inputTokens !== undefined
-                    ? gemini.usageMetadata.totalTokenCount - inputTokens
-                    : gemini.usageMetadata?.candidatesTokenCount === undefined
-                      ? undefined
-                      : gemini.usageMetadata.candidatesTokenCount +
-                        (gemini.usageMetadata.thoughtsTokenCount ?? 0)
-                  : claude!.usage?.output_tokens;
+                    : metadata.promptTokenCount +
+                      (metadata.toolUsePromptTokenCount ?? 0);
+                const outputTokens =
+                  metadata?.candidatesTokenCount !== undefined
+                    ? metadata.candidatesTokenCount +
+                      (metadata.thoughtsTokenCount ?? 0)
+                    : metadata?.totalTokenCount !== undefined &&
+                        inputTokens !== undefined
+                      ? metadata.totalTokenCount - inputTokens
+                      : undefined;
+                const cachedTokens = metadata?.cachedContentTokenCount ?? 0;
                 controller.enqueue({
                   type: "text",
                   id,
@@ -423,11 +361,12 @@ export function createVertexBatchProvider(
                   result: {
                     content: [
                       { type: "text", text },
-                      ...sources.map((url) => ({
+                      ...sources.map((source) => ({
                         type: "source" as const,
                         sourceType: "url" as const,
                         id: randomUUID(),
-                        url,
+                        url: source.uri,
+                        ...(source.title ? { title: source.title } : {}),
                       })),
                     ],
                     finishReason: { unified: "stop", raw: "stop" },
@@ -435,14 +374,17 @@ export function createVertexBatchProvider(
                     usage: {
                       inputTokens: {
                         total: inputTokens,
-                        noCache: claude?.usage?.input_tokens,
-                        cacheRead: claude?.usage?.cache_read_input_tokens,
-                        cacheWrite: claude?.usage?.cache_creation_input_tokens,
+                        noCache:
+                          inputTokens === undefined
+                            ? undefined
+                            : inputTokens - cachedTokens,
+                        cacheRead: cachedTokens,
+                        cacheWrite: undefined,
                       },
                       outputTokens: {
                         total: outputTokens,
                         text: undefined,
-                        reasoning: gemini?.usageMetadata?.thoughtsTokenCount,
+                        reasoning: gemini.usageMetadata?.thoughtsTokenCount,
                       },
                     },
                   },
