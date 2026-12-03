@@ -1,4 +1,5 @@
-import type { BrandMention, BrandMentions } from "./types";
+import type { BrandMention, BrandMentions, CompetitorMentions } from "./types";
+import { normalizeCompetitorBrands } from "./competitor-brands";
 import { isBrandUrl, normalizePageUrl } from "./website-urls";
 
 const escapePattern = (value: string) =>
@@ -9,7 +10,7 @@ const escapePattern = (value: string) =>
 export function detectBrandMentions(
   text: string,
   brandName: string,
-  brandUrl: string,
+  brandUrl?: string,
 ): BrandMentions {
   const matches: BrandMention[] = [];
   const urlSpans: { start: number; end: number }[] = [];
@@ -25,7 +26,7 @@ export function detectBrandMentions(
     const start = match.index;
     const end = start + value.length;
     urlSpans.push({ start, end });
-    if (isBrandUrl(value, brandUrl))
+    if (brandUrl && isBrandUrl(value, brandUrl))
       matches.push({
         kind: "website",
         text: value,
@@ -48,28 +49,30 @@ export function detectBrandMentions(
     end: match.index + match[0].length,
   }));
 
-  try {
-    const website = new URL(brandUrl);
-    // A bare configured hostname also identifies the website. Do not match a
-    // subdomain, lookalike suffix, email address, or a hostname inside another URL.
-    const pattern = new RegExp(
-      `(?<![\\p{L}\\p{N}_.@/:-])${escapePattern(website.host)}(?![\\p{L}\\p{N}_@:-]|\\.[\\p{L}\\p{N}_-])`,
-      "giu",
-    );
-    for (const match of text.matchAll(pattern)) {
-      const start = match.index;
-      const end = start + match[0].length;
-      if (!insideUrl(start, end))
-        matches.push({
-          kind: "website",
-          text: match[0],
-          start,
-          end,
-          url: website.origin,
-        });
+  if (brandUrl) {
+    try {
+      const website = new URL(brandUrl);
+      // A bare configured hostname also identifies the website. Do not match a
+      // subdomain, lookalike suffix, email address, or a hostname inside another URL.
+      const pattern = new RegExp(
+        `(?<![\\p{L}\\p{N}_.@/:-])${escapePattern(website.host)}(?![\\p{L}\\p{N}_@:-]|\\.[\\p{L}\\p{N}_-])`,
+        "giu",
+      );
+      for (const match of text.matchAll(pattern)) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (!insideUrl(start, end))
+          matches.push({
+            kind: "website",
+            text: match[0],
+            start,
+            end,
+            url: website.origin,
+          });
+      }
+    } catch {
+      // The boundary validates project URLs; malformed legacy URLs have no match.
     }
-  } catch {
-    // The boundary validates project URLs; malformed legacy URLs have no match.
   }
   const name = brandName.trim();
   if (name) {
@@ -94,5 +97,31 @@ export function detectBrandMentions(
     websiteCount: matches.filter((match) => match.kind === "website").length,
     total: matches.length,
     matches,
+  };
+}
+
+export function detectCompetitorMentions(
+  text: string,
+  competitorBrands: string[],
+): CompetitorMentions {
+  // Names are counted independently. If both "OpenAI" and "OpenAI Codex" are
+  // configured, one phrase can match both; the total sums per-brand counts.
+  const brands = normalizeCompetitorBrands(competitorBrands).map(
+    (brandName) => {
+      const detected = detectBrandMentions(text, brandName);
+      return {
+        brandName,
+        total: detected.nameCount,
+        matches: detected.matches.map(({ text, start, end }) => ({
+          text,
+          start,
+          end,
+        })),
+      };
+    },
+  );
+  return {
+    total: brands.reduce((total, brand) => total + brand.total, 0),
+    brands,
   };
 }

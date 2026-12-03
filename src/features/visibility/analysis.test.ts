@@ -429,11 +429,138 @@ test("extraction and review retain saved regional context without treating it as
     assert.ok(system);
     assert.match(system.content, /Never invent missing qualifiers/);
     assert.match(system.content, /does not by itself contradict a claim/);
+    assert.match(system.content, /claims, summaries and recommendations/);
+    assert.match(system.content, /audience preferences, not requirements/);
     assert.match(
       system.content,
       /inconclusive when comparable evidence is unavailable/,
     );
   }
+});
+
+test("NL and EUR preferences cannot turn a confirmed USD price into a website correction", async () => {
+  const region = {
+    countryCode: "NL",
+    language: "en-GB",
+    currency: "EUR",
+    timeZone: "Europe/Amsterdam",
+  };
+  const price = "Acme Pro is USD 20 per month.";
+  const caveat =
+    "The precise Dutch checkout price and VAT treatment are unverified.";
+  const pricePage = extractSnapshot(`<main>${price}</main>`, input.brandUrl);
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? { claims: [{ text: price, quote: price, citedUrl: input.brandUrl }] }
+      : {
+          summary:
+            "The captured price is USD; local checkout remains unverified.",
+          recommendations: [
+            {
+              kind: "website-correction",
+              sourceClaimIds: prompt.suppliedData!.claims.map(
+                (claim) => claim.id,
+              ),
+              priority: "high",
+              title: "Change USD prices to EUR",
+              description:
+                "The preferred currency requires changing the website.",
+              evidenceUrls: [input.brandUrl],
+            },
+            {
+              kind: "regional-verification",
+              sourceClaimIds: prompt.suppliedData!.claims.map(
+                (claim) => claim.id,
+              ),
+              priority: "high",
+              title: "Replace USD with EUR immediately",
+              description:
+                "Add Dutch prices because the website must be wrong.",
+              evidenceUrls: [input.brandUrl],
+            },
+          ],
+          claims: [
+            {
+              sourceClaimIds: prompt.suppliedData!.claims.map(
+                (claim) => claim.id,
+              ),
+              evidence: [
+                { url: input.brandUrl, quote: price, verdict: "Supports" },
+              ],
+              needsUpdateUrls: [],
+            },
+          ],
+        },
+  );
+  const result = await analyseRun(
+    { ...input, region },
+    [{ ...response, text: `${price} ${caveat}` }],
+    [pricePage],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.equal(model.doGenerateCalls.length, 2);
+  assert.equal(result.claims[0].outcome, "Confirmed");
+  assert.deepEqual(result.claims[0].needsUpdateUrls, []);
+  assert.equal(result.recommendations.length, 1);
+  assert.equal(result.recommendations[0].kind, "investigation");
+  assert.equal(result.recommendations[0].priority, "low");
+  assert.doesNotMatch(
+    JSON.stringify(result.recommendations),
+    /immediately|must be wrong|requires changing/,
+  );
+  assert.ok(
+    result.ignoredReferences?.some((item) => item.kind === "recommendation"),
+  );
+});
+
+test("recommendations cannot borrow a claim identity outside the current review batch", async () => {
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? {
+          claims: [
+            {
+              text: rawClaim.text,
+              quote: rawClaim.mentions[0].quote,
+              citedUrl: input.brandUrl,
+            },
+          ],
+        }
+      : {
+          ...raw,
+          recommendations: [
+            {
+              kind: "evidence-verification",
+              sourceClaimIds: ["another-batch-claim"],
+              priority: "high",
+              title: "Borrowed recommendation",
+              description: "Review this unrelated finding.",
+              evidenceUrls: [input.brandUrl],
+            },
+          ],
+          claims: [
+            {
+              sourceClaimIds: prompt.suppliedData!.claims.map(
+                (claim) => claim.id,
+              ),
+              evidence: rawClaim.evidence,
+              needsUpdateUrls: [],
+            },
+          ],
+        },
+  );
+  const result = await analyseRun(input, [response], [snapshot], async () => ({
+    model,
+    modelId: "mock-analysis",
+  }));
+  assert.equal(result.claims[0].outcome, "Confirmed");
+  assert.deepEqual(result.recommendations, []);
+  assert.ok(
+    result.ignoredReferences?.some(
+      (item) =>
+        item.kind === "recommendation" &&
+        /outside this batch/.test(item.reason),
+    ),
+  );
 });
 
 test("claim extraction leaves room for structured facts and reasoning without reducing evidence-review reasoning", async () => {
@@ -610,6 +737,8 @@ test("analysis ignores third-party evidence even when a previous run captured it
           title: "A suggestion",
           description: "Review content",
           evidenceUrls: [externalUrl, input.brandUrl],
+          kind: "evidence-verification",
+          claimTexts: [rawClaim.text],
         },
       ],
       claims: [
@@ -629,7 +758,10 @@ test("analysis ignores third-party evidence even when a previous run captured it
   assert.deepEqual(result.claims[0].evidence, []);
   assert.equal(result.claims[0].verdict, "Nothing relevant");
   assert.deepEqual(result.claims[0].needsUpdateUrls, []);
-  assert.deepEqual(result.recommendations[0].evidenceUrls, [input.brandUrl]);
+  assert.deepEqual(result.recommendations, []);
+  assert.ok(
+    result.ignoredReferences?.some((item) => item.kind === "recommendation"),
+  );
 });
 
 test("saved analysis removes external evidence, preserves overrides and does not present its old conclusions", () => {
@@ -1342,6 +1474,10 @@ test("opinion-only responses have no factual claims and cannot create derived co
                 title: "Unsupported recommendation",
                 description: "Promote the subjective claim",
                 evidenceUrls: [],
+                kind: "website-correction",
+                sourceClaimIds: prompt.suppliedData!.claims.map(
+                  (claim) => claim.id,
+                ),
               },
             ],
             claimChecks: prompt.suppliedData!.claims.map((claim) => ({

@@ -1,7 +1,8 @@
 import { getPrisma } from "@/lib/prisma";
 import { Prisma } from "@/generated/prisma/client";
 import { RequestError } from "./http";
-import { regionSchema } from "./validation";
+import { competitorBrandsSchema, regionSchema } from "./validation";
+import { normalizeCompetitorBrands } from "./competitor-brands";
 import type { Project, RunInput } from "./types";
 
 const counts = {
@@ -14,6 +15,7 @@ function project(row: {
   brandUrl: string;
   description: string;
   prompts: string[];
+  competitorBrands: string[];
   region: Prisma.JsonValue;
   schedule: { timeZone: string } | null;
   createdAt: Date;
@@ -26,6 +28,7 @@ function project(row: {
     brandUrl: row.brandUrl,
     description: row.description,
     prompts: row.prompts,
+    competitorBrands: row.competitorBrands,
     region: row.region === null ? null : regionSchema.parse(row.region),
     scheduleTimeZone: row.schedule?.timeZone ?? null,
     createdAt: row.createdAt.toISOString(),
@@ -37,6 +40,22 @@ function regionData(region: Project["region"]) {
   if (region === undefined) return undefined;
   return region === null ? Prisma.DbNull : regionSchema.parse(region);
 }
+function competitorData(
+  competitors: Project["competitorBrands"],
+  brandName: string,
+) {
+  if (competitors === undefined) return undefined;
+  const parsed = competitorBrandsSchema.parse(competitors);
+  const ownName = normalizeCompetitorBrands([
+    brandName,
+  ])[0]?.toLocaleLowerCase();
+  if (parsed.some((competitor) => competitor.toLocaleLowerCase() === ownName))
+    throw new RequestError(
+      "The project’s own brand cannot be listed as a competitor.",
+      400,
+    );
+  return parsed;
+}
 export async function listProjects() {
   return (
     await getPrisma().visibilityProject.findMany({
@@ -47,18 +66,30 @@ export async function listProjects() {
 }
 export async function createProject(
   input: Pick<RunInput, "brandName" | "brandUrl"> &
-    Partial<Pick<Project, "description" | "prompts" | "region">>,
+    Partial<
+      Pick<Project, "description" | "prompts" | "region" | "competitorBrands">
+    >,
 ) {
   return project(
     await getPrisma().visibilityProject.create({
-      data: { ...input, region: regionData(input.region) },
+      data: {
+        ...input,
+        region: regionData(input.region),
+        competitorBrands: competitorData(
+          input.competitorBrands,
+          input.brandName,
+        ),
+      },
       include: counts,
     }),
   );
 }
 export async function updateProject(
   id: string,
-  input: Pick<Project, "description" | "prompts" | "region">,
+  input: Pick<
+    Project,
+    "description" | "prompts" | "region" | "competitorBrands"
+  >,
 ) {
   return getPrisma().$transaction(async (db) => {
     await db.$queryRaw`SELECT "id" FROM "VisibilityProject" WHERE "id" = ${id} FOR UPDATE`;
@@ -68,7 +99,11 @@ export async function updateProject(
       throw new RequestError("Restore this project before editing it.", 409);
     const updated = await db.visibilityProject.update({
       where: { id },
-      data: { ...input, region: regionData(input.region) },
+      data: {
+        ...input,
+        region: regionData(input.region),
+        competitorBrands: competitorData(input.competitorBrands, row.brandName),
+      },
       include: counts,
     });
     if (!input.prompts.length)

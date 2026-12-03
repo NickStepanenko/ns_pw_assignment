@@ -8,6 +8,7 @@ import {
   newRunInputSchema,
   analysisInputSchema,
   scheduleInputSchema,
+  competitorBrandsSchema,
 } from "./validation";
 const valid = {
   brandName: "Brand",
@@ -15,6 +16,60 @@ const valid = {
   prompts: ["What does this brand offer?"],
   providers: ["chatgpt"],
 };
+
+test("project competitor lists normalize names, enforce limits and retain omitted updates", () => {
+  assert.deepEqual(
+    competitorBrandsSchema.parse([" OpenAI ", "OPENAI", "Google   Gemini"]),
+    ["OpenAI", "Google Gemini"],
+  );
+  assert.deepEqual(competitorBrandsSchema.parse([]), []);
+  for (const names of [
+    [""],
+    ["  "],
+    ["OpenAI; Google"],
+    ["x".repeat(401)],
+    Array.from({ length: 31 }, (_, index) => `Competitor ${index}`),
+  ])
+    assert.equal(competitorBrandsSchema.safeParse(names).success, false);
+  assert.equal(
+    competitorBrandsSchema.safeParse(Array(31).fill("Same brand")).success,
+    true,
+  );
+  const project = { brandName: "Acme", brandUrl: "https://example.com" };
+  assert.deepEqual(
+    projectInputSchema.parse({ ...project, competitorBrands: [" OpenAI "] })
+      .competitorBrands,
+    ["OpenAI"],
+  );
+  assert.equal(
+    projectUpdateSchema.parse({ description: "", prompts: [] })
+      .competitorBrands,
+    undefined,
+  );
+  assert.deepEqual(
+    projectUpdateSchema.parse({
+      description: "",
+      prompts: [],
+      competitorBrands: [],
+    }).competitorBrands,
+    [],
+  );
+  assert.equal(runInputSchema.parse(valid).competitorBrands, undefined);
+  assert.deepEqual(
+    runInputSchema.parse({ ...valid, competitorBrands: ["OpenAI"] })
+      .competitorBrands,
+    ["OpenAI"],
+  );
+  assert.equal(
+    newRunInputSchema.safeParse({
+      projectId: "00000000-0000-0000-0000-000000000001",
+      prompts: valid.prompts,
+      providers: valid.providers,
+      competitorBrands: ["Override"],
+    }).success,
+    false,
+  );
+});
 test("requires brand, HTTP URL, one through ten nonempty prompts and providers", () => {
   assert.equal(runInputSchema.safeParse(valid).success, true);
   for (const change of [

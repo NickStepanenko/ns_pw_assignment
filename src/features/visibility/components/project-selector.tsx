@@ -128,6 +128,10 @@ export function ProjectSelector({
                 <SafeLink url={selected.brandUrl} />
               </div>
               <ProjectRegionSummary project={selected} />
+              <Typography.Text className={styles.wrapAnywhere}>
+                Competitor brands:{" "}
+                {selected.competitorBrands?.join("; ") || "None configured"}
+              </Typography.Text>
               <Flex
                 align="center"
                 justify="space-between"

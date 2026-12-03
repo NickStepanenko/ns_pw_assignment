@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detectBrandMentions } from "./brand-mentions";
+import {
+  detectBrandMentions,
+  detectCompetitorMentions,
+} from "./brand-mentions";
 
 test("answer mentions retain exact offsets and distinguish names from same-origin website links", () => {
   const text =
@@ -55,4 +58,90 @@ test("brand names support literal punctuation, Unicode boundaries, and variable 
     1,
   );
   assert.equal(detectBrandMentions("A useful answer", "", "bad url").total, 0);
+});
+
+test("competitor mentions count answer text and Markdown labels with exact original offsets", () => {
+  const text =
+    "Compare OPENAI with [Google](https://google.example/). OpenAI works too.";
+  const result = detectCompetitorMentions(text, [
+    " OpenAI ",
+    "Google",
+    "openai",
+    "Missing",
+  ]);
+  assert.equal(result.total, 3);
+  assert.deepEqual(
+    result.brands.map(({ brandName, total }) => ({ brandName, total })),
+    [
+      { brandName: "OpenAI", total: 2 },
+      { brandName: "Google", total: 1 },
+      { brandName: "Missing", total: 0 },
+    ],
+  );
+  for (const brand of result.brands)
+    for (const match of brand.matches)
+      assert.equal(text.slice(match.start, match.end), match.text);
+  assert.deepEqual(result.brands[2].matches, []);
+});
+
+test("competitor name matching ignores URLs, bare domains, email addresses and longer words", () => {
+  const text = [
+    "OpenAICorp SuperOpenAI OpenAI_company",
+    "https://openai.example/ https://other.example/OpenAI?source=Google",
+    "openai.example sub.openai.example sales@openai.example",
+    "https://other.example/?url=https://google.example/ google.example",
+    "[source](https://google.example/docs)",
+  ].join("\n");
+  const result = detectCompetitorMentions(text, ["OpenAI", "Google"]);
+  assert.equal(result.total, 0);
+  assert.ok(
+    result.brands.every(
+      (brand) => brand.total === 0 && brand.matches.length === 0,
+    ),
+  );
+});
+
+test("competitor names retain literal regex punctuation, Unicode boundaries and whitespace variation", () => {
+  const text =
+    "C++ Studio and C++\nSTUDIO; Élan, ÉLAN and Élanique. A&B + A+B.";
+  const result = detectCompetitorMentions(text, [
+    "C++ Studio",
+    "Élan",
+    "A&B",
+    "A+B",
+  ]);
+  assert.deepEqual(
+    result.brands.map((brand) => brand.total),
+    [2, 2, 1, 1],
+  );
+  assert.equal(result.total, 6);
+  for (const brand of result.brands)
+    for (const match of brand.matches)
+      assert.equal(text.slice(match.start, match.end), match.text);
+});
+
+test("overlapping configured names count independently, while empty input has explicit zeroes", () => {
+  const overlapping = detectCompetitorMentions("OpenAI Codex", [
+    "OpenAI",
+    "OpenAI Codex",
+  ]);
+  assert.equal(overlapping.total, 2);
+  assert.deepEqual(
+    overlapping.brands.map((brand) => brand.total),
+    [1, 1],
+  );
+  assert.deepEqual(detectCompetitorMentions("", ["Google"]), {
+    total: 0,
+    brands: [{ brandName: "Google", total: 0, matches: [] }],
+  });
+  assert.deepEqual(detectCompetitorMentions("Google appears here", []), {
+    total: 0,
+    brands: [],
+  });
+  const nameOnly = detectBrandMentions(
+    "Google https://google.example",
+    "Google",
+  );
+  assert.equal(nameOnly.nameCount, 1);
+  assert.equal(nameOnly.websiteCount, 0);
 });

@@ -7,11 +7,14 @@ import {
 } from "./evidence-scope";
 import { isBrandUrl, normalizePageUrl } from "./website-urls";
 import { estimateStoredUsage } from "./pricing";
-import { detectBrandMentions } from "./brand-mentions";
+import {
+  detectBrandMentions,
+  detectCompetitorMentions,
+} from "./brand-mentions";
 import { getProviderAssessments } from "./scoring";
 import { RequestError } from "./http";
 import { regionDefaults } from "./regional-context";
-import { regionSchema } from "./validation";
+import { competitorBrandsSchema, regionSchema } from "./validation";
 import type { Prisma } from "@/generated/prisma/client";
 import type {
   Analysis,
@@ -46,6 +49,9 @@ function summary(row: RunRow): RunSummary {
     status: row.status as RunSummary["status"],
     prompts: input.prompts,
     providers: input.providers,
+    competitorBrands: competitorBrandsSchema.parse(
+      input.competitorBrands ?? [],
+    ),
     region: input.region == null ? null : regionSchema.parse(input.region),
   };
 }
@@ -78,6 +84,7 @@ export async function createRun(request: NewRunInput) {
       brandUrl: project.brandUrl,
       prompts: request.prompts,
       providers: request.providers,
+      competitorBrands: competitorBrandsSchema.parse(project.competitorBrands),
       region:
         project.region !== null
           ? regionSchema.parse(project.region)
@@ -105,6 +112,9 @@ export async function getRun(
     include: { responses: true, snapshots: true },
   });
   if (!row) return null;
+  const competitorBrands = competitorBrandsSchema.parse(
+    (row.input as RunInput).competitorBrands ?? [],
+  );
   const selectedExecutionId = executionId ?? row.currentAnalysisExecutionId;
   const execution = selectedExecutionId
     ? await db.analysisExecution.findFirst({
@@ -174,6 +184,10 @@ export async function getRun(
           row.brandName,
           row.brandUrl,
         ),
+        competitorMentions:
+          response.status === "succeeded"
+            ? detectCompetitorMentions(response.text, competitorBrands)
+            : undefined,
         usage: estimateStoredUsage(
           response.usage,
           response.provider.toUpperCase(),
@@ -231,14 +245,21 @@ export async function getRun(
 export async function saveResponse(
   runId: string,
   response: ProviderResponse,
-  brand?: Pick<RunInput, "brandName" | "brandUrl">,
+  brand?: Pick<RunInput, "brandName" | "brandUrl" | "competitorBrands">,
 ) {
-  const context =
-    brand ??
-    (await getPrisma().visibilityRun.findUniqueOrThrow({
-      where: { id: runId },
-      select: { brandName: true, brandUrl: true },
-    }));
+  const savedRun =
+    !brand || brand.competitorBrands === undefined
+      ? await getPrisma().visibilityRun.findUniqueOrThrow({
+          where: { id: runId },
+          select: { brandName: true, brandUrl: true, input: true },
+        })
+      : null;
+  const context = brand ?? savedRun!;
+  const competitorBrands = competitorBrandsSchema.parse(
+    brand?.competitorBrands ??
+      (savedRun?.input as RunInput | undefined)?.competitorBrands ??
+      [],
+  );
   response = {
     ...response,
     brandMentions: detectBrandMentions(
@@ -246,6 +267,10 @@ export async function saveResponse(
       context.brandName,
       context.brandUrl,
     ),
+    competitorMentions:
+      response.status === "succeeded"
+        ? detectCompetitorMentions(response.text, competitorBrands)
+        : undefined,
   };
   await getPrisma().providerResult.upsert({
     where: { id: response.id },

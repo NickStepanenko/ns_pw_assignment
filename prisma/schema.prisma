@@ -8,16 +8,17 @@ datasource db {
 }
 
 model VisibilityProject {
-  id          String          @id @default(uuid())
-  brandName   String          @db.VarChar(400)
-  brandUrl    String          @db.VarChar(400)
-  description String          @default("") @db.VarChar(2000)
-  prompts     String[]        @default([])
-  region      Json?
-  createdAt   DateTime        @default(now())
-  archivedAt  DateTime?
-  runs        VisibilityRun[]
-  schedule    RunSchedule?
+  id               String          @id @default(uuid())
+  brandName        String          @db.VarChar(400)
+  brandUrl         String          @db.VarChar(400)
+  description      String          @default("") @db.VarChar(2000)
+  prompts          String[]        @default([])
+  competitorBrands String[]        @default([])
+  region           Json?
+  createdAt        DateTime        @default(now())
+  archivedAt       DateTime?
+  runs             VisibilityRun[]
+  schedule         RunSchedule?
 
   @@index([archivedAt, createdAt(sort: Desc)])
 }

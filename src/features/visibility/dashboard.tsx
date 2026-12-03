@@ -233,6 +233,11 @@ export function Dashboard() {
           {state.selectedProject && (
             <ProjectRegionSummary project={state.selectedProject} />
           )}
+          <Typography.Text className={styles.wrapAnywhere}>
+            Competitor brands:{" "}
+            {state.selectedProject?.competitorBrands?.join("; ") ||
+              "None configured"}
+          </Typography.Text>
           <RunForm
             key={`${state.selectedProjectId}:${formVersion}`}
             capabilities={state.capabilities}
@@ -271,8 +276,8 @@ export function Dashboard() {
       >
         <Typography.Paragraph type="secondary">
           {editingProject
-            ? "Update the description, region and default prompts for future runs. Saved runs keep their original prompts and region."
-            : "Set the brand details, regional context and optional default prompts. All runs in this project use this brand name and website."}
+            ? "Update the description, competitors, region and default prompts for future runs. Saved runs keep their original settings."
+            : "Set the brand details, competitor brands, regional context and optional default prompts. All runs in this project use this brand name and website."}
         </Typography.Paragraph>
         <ProjectForm
           key={`${editingProject ? state.selectedProjectId : "new"}:${projectFormVersion}`}
@@ -288,6 +293,7 @@ export function Dashboard() {
                   description: values.description,
                   prompts: values.prompts,
                   region: values.region,
+                  competitorBrands: values.competitorBrands,
                 })
               : await state.createProject(values);
             if (saved) {

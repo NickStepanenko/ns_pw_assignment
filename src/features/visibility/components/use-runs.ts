@@ -274,7 +274,12 @@ export function useRuns() {
   const createProject = async (
     input: Pick<
       Project,
-      "brandName" | "brandUrl" | "description" | "prompts" | "region"
+      | "brandName"
+      | "brandUrl"
+      | "description"
+      | "prompts"
+      | "region"
+      | "competitorBrands"
     >,
   ): Promise<boolean> => {
     if (projectSubmittingRef.current) return false;
@@ -291,6 +296,7 @@ export function useRuns() {
           description: input.description.trim(),
           prompts: input.prompts.map((prompt) => prompt.trim()),
           region: input.region ?? null,
+          competitorBrands: input.competitorBrands ?? [],
         }),
       });
       setProjects((items) => [created, ...items]);
@@ -306,7 +312,10 @@ export function useRuns() {
   };
 
   const updateProject = async (
-    input: Pick<Project, "description" | "prompts" | "region">,
+    input: Pick<
+      Project,
+      "description" | "prompts" | "region" | "competitorBrands"
+    >,
   ): Promise<boolean> => {
     if (
       !selectedProjectId ||
@@ -328,6 +337,7 @@ export function useRuns() {
             description: input.description.trim(),
             prompts: input.prompts.map((prompt) => prompt.trim()),
             region: input.region ?? null,
+            competitorBrands: input.competitorBrands ?? [],
           }),
         },
       );

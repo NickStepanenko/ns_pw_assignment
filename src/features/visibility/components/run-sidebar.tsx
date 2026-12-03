@@ -103,6 +103,11 @@ export function RunSidebar({
                   Regional context:{" "}
                   {run.region ? formatRegion(run.region) : "Not recorded"}
                 </Typography.Text>
+                <Typography.Text className={styles.wrapAnywhere}>
+                  Competitor brands:{" "}
+                  {run.competitorBrands?.join("; ") ||
+                    "None tracked in this run"}
+                </Typography.Text>
               </Flex>
               {(active || analysing) && (
                 <Flex vertical gap={token.marginXXS} role="status">

@@ -196,6 +196,7 @@ test("project region defaults can be overridden without changing a saved run and
     {
       description: project.description,
       prompts: project.prompts,
+      competitorBrands: [],
       region: { ...us, language: "en-GB" },
     },
   ]);
@@ -264,6 +265,7 @@ test("unknown schedule timezone and historical records do not invent a market; n
     {
       brandName: "New brand",
       brandUrl: "https://new.example/",
+      competitorBrands: [],
       description: "",
       prompts: [],
       region: null,

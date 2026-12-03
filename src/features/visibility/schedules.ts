@@ -165,6 +165,7 @@ export async function processDueSchedules(now = new Date()): Promise<number> {
         brandName: project.brandName,
         brandUrl: project.brandUrl,
         prompts: project.prompts,
+        competitorBrands: project.competitorBrands,
         providers: current.providers,
         region:
           project.region === null

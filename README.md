@@ -98,6 +98,33 @@ IP-based localization and cookies can still affect returned content. Use a suita
 regional brand URL where available; same-origin fetching restrictions still apply.
 Extraction and review retain the saved market context and are instructed not to
 treat unlike-market prices as contradictions merely because their amounts differ.
+Requested currency and language are audience preferences, not website requirements.
+New recommendations must reference eligible claim IDs from their own review batch.
+Website corrections require verified contradictory quotations corroborated by another
+captured page on the brand origin. A captured USD page for an NL/EUR audience alone
+cannot justify currency conversion, local-price or VAT changes. Regional uncertainty
+uses fixed, conditional verification guidance, labelled **Verification needed**;
+unsupported proposals are retained in ignored-reference diagnostics. These checks
+add no analysis requests. Historical recommendations retain their saved wording;
+rerun analysis of saved responses to generate recommendations under the new policy.
+
+**New project / Edit project → Competitor brands** accepts names separated by
+semicolons, for example `OpenAI; Google; Perplexity`. Empty entries are ignored;
+whitespace is normalized and duplicate names are removed case-insensitively.
+Track up to 30 names of up to 400 characters each. The project's own brand cannot
+also be a competitor. Clearing the field removes competitors from future runs.
+Manual and scheduled runs snapshot the configured list, so editing a project never
+changes an earlier run's tracked brands. Older runs without a list show no tracked
+competitors.
+
+Each response shows competitor mentions beside brand mentions, with per-brand
+counts and the exact matched text/character positions. Matching is literal,
+case-insensitive and tolerant of whitespace; it excludes longer-word substrings,
+URLs, bare domains, email addresses, prompts and search-result metadata. Each
+configured name is counted independently, including overlapping names. Successful
+answers show zero for configured names that do not occur; failed answers show
+unavailable. Detection runs locally on saved response text, adds no AI requests,
+and does not inject competitor names into provider prompts or expand website fetching.
 
 Scheduling runs inside the existing database worker. Keep the app/worker running
 and the host machine awake; the browser tab can be closed. The local setup does

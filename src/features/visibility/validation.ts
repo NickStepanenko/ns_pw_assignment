@@ -1,6 +1,29 @@
 import { z } from "zod";
 import { PROVIDERS } from "./types";
 import { countryOptions, currencyCodes } from "./regional-context";
+import {
+  MAX_COMPETITOR_BRANDS,
+  MAX_COMPETITOR_BRAND_LENGTH,
+  normalizeCompetitorBrands,
+} from "./competitor-brands";
+
+export const competitorBrandsSchema = z
+  .array(
+    z
+      .string()
+      .trim()
+      .min(1, "Competitor names cannot be empty.")
+      .max(MAX_COMPETITOR_BRAND_LENGTH)
+      .refine(
+        (value) => !value.includes(";"),
+        "Separate competitor names into individual entries.",
+      ),
+  )
+  .transform(normalizeCompetitorBrands)
+  .refine(
+    (values) => values.length <= MAX_COMPETITOR_BRANDS,
+    `Track up to ${MAX_COMPETITOR_BRANDS} competitor brands per project.`,
+  );
 
 export const regionSchema = z
   .object({
@@ -75,6 +98,7 @@ export const runInputSchema = z
       }, "Use an HTTP or HTTPS website URL without credentials."),
     prompts: promptsSchema.min(1),
     region: regionSchema.nullable().optional(),
+    competitorBrands: competitorBrandsSchema.optional(),
     providers: z
       .array(z.enum(PROVIDERS))
       .min(1)
@@ -97,12 +121,14 @@ export const projectInputSchema = runInputSchema
     description: z.string().trim().max(2000).default(""),
     prompts: promptsSchema.default([]),
     region: regionSchema.nullable().optional(),
+    competitorBrands: competitorBrandsSchema.optional(),
   });
 export const projectUpdateSchema = z
   .object({
     description: z.string().trim().max(2000),
     prompts: promptsSchema,
     region: regionSchema.nullable().optional(),
+    competitorBrands: competitorBrandsSchema.optional(),
   })
   .strict();
 export const newRunInputSchema = runInputSchema

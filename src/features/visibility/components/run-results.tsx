@@ -46,7 +46,10 @@ import { RunNotices } from "./run-notices";
 import { ResponseMarkdown } from "./response-markdown";
 import { ResponseSources } from "./response-sources";
 import { AnalysisExecutions } from "./analysis-executions";
-import { detectBrandMentions } from "../brand-mentions";
+import {
+  detectBrandMentions,
+  detectCompetitorMentions,
+} from "../brand-mentions";
 
 type ProviderMetric = {
   provider: ProviderId;
@@ -287,6 +290,12 @@ export function RunResults({
         run.brandName,
         run.brandUrl,
       ),
+    competitorMentions:
+      response.competitorMentions ??
+      detectCompetitorMentions(
+        response.status === "succeeded" ? response.text : "",
+        run.competitorBrands ?? [],
+      ),
   }));
   const active = run.status === "running" || run.status === "queued";
   const usage = [
@@ -510,6 +519,19 @@ export function RunResults({
                     >
                       {recommendation.priority} priority
                     </Tag>
+                    {recommendation.kind && (
+                      <Tag
+                        color={
+                          recommendation.kind === "website-correction"
+                            ? "warning"
+                            : "processing"
+                        }
+                      >
+                        {recommendation.kind === "website-correction"
+                          ? "Website conflict"
+                          : "Verification needed"}
+                      </Tag>
+                    )}
                     <Typography.Text strong>
                       {recommendation.title}
                     </Typography.Text>
@@ -595,7 +617,36 @@ export function RunResults({
                   {
                     key: "brandMentions",
                     label: "Brand mentions in answer",
-                    children: `${response.brandMentions.total} (${response.brandMentions.nameCount} name, ${response.brandMentions.websiteCount} website)`,
+                    children:
+                      response.status === "succeeded"
+                        ? `${response.brandMentions.total} (${response.brandMentions.nameCount} name, ${response.brandMentions.websiteCount} website)`
+                        : "Unavailable",
+                  },
+                  {
+                    key: "competitorMentions",
+                    label: "Competitor mentions in answer",
+                    children: !run.competitorBrands?.length ? (
+                      "No competitors tracked for this run"
+                    ) : response.status !== "succeeded" ? (
+                      "Unavailable"
+                    ) : (
+                      <Flex vertical gap={token.marginXXS}>
+                        <Typography.Text>
+                          {response.competitorMentions.total} total
+                        </Typography.Text>
+                        <Space wrap size="small">
+                          {response.competitorMentions.brands.map((brand) => (
+                            <Tag
+                              key={brand.brandName}
+                              className={styles.wrapAnywhere}
+                              style={{ whiteSpace: "normal" }}
+                            >
+                              {brand.brandName}: {brand.total}
+                            </Tag>
+                          ))}
+                        </Space>
+                      </Flex>
+                    ),
                   },
                   {
                     key: "search",
@@ -606,48 +657,102 @@ export function RunResults({
                   },
                 ]}
               />
-              {response.brandMentions.total > 0 && (
-                <Collapse
-                  size="small"
-                  items={[
-                    {
-                      key: "brand-mentions",
-                      label: `Detected brand mentions (${response.brandMentions.total})`,
-                      children: (
-                        <Flex vertical gap={token.marginSM}>
-                          <Typography.Text type="secondary">
-                            Exact brand-name and website occurrences in this
-                            answer, independent of factual claims. Website URLs
-                            use the configured origin; search metadata and the
-                            prompt are excluded.
-                          </Typography.Text>
-                          {response.brandMentions.matches.map((mention) => (
-                            <Flex
-                              key={`${mention.kind}-${mention.start}-${mention.end}`}
-                              vertical
-                              gap={token.marginXS}
-                            >
-                              <Space wrap>
-                                <Tag>
-                                  {mention.kind === "name"
-                                    ? "Brand name"
-                                    : "Brand website"}
-                                </Tag>
-                                <Typography.Text type="secondary">
-                                  Characters {mention.start + 1}–{mention.end}
+              {response.status === "succeeded" &&
+                response.brandMentions.total > 0 && (
+                  <Collapse
+                    size="small"
+                    items={[
+                      {
+                        key: "brand-mentions",
+                        label: `Detected brand mentions (${response.brandMentions.total})`,
+                        children: (
+                          <Flex vertical gap={token.marginSM}>
+                            <Typography.Text type="secondary">
+                              Exact brand-name and website occurrences in this
+                              answer, independent of factual claims. Website
+                              URLs use the configured origin; search metadata
+                              and the prompt are excluded.
+                            </Typography.Text>
+                            {response.brandMentions.matches.map((mention) => (
+                              <Flex
+                                key={`${mention.kind}-${mention.start}-${mention.end}`}
+                                vertical
+                                gap={token.marginXS}
+                              >
+                                <Space wrap>
+                                  <Tag>
+                                    {mention.kind === "name"
+                                      ? "Brand name"
+                                      : "Brand website"}
+                                  </Tag>
+                                  <Typography.Text type="secondary">
+                                    Characters {mention.start + 1}–{mention.end}
+                                  </Typography.Text>
+                                </Space>
+                                <Typography.Text
+                                  className={styles.wrapAnywhere}
+                                >
+                                  {mention.text}
                                 </Typography.Text>
-                              </Space>
-                              <Typography.Text className={styles.wrapAnywhere}>
-                                {mention.text}
-                              </Typography.Text>
-                            </Flex>
-                          ))}
-                        </Flex>
-                      ),
-                    },
-                  ]}
-                />
-              )}
+                              </Flex>
+                            ))}
+                          </Flex>
+                        ),
+                      },
+                    ]}
+                  />
+                )}
+              {response.status === "succeeded" &&
+                Boolean(run.competitorBrands?.length) &&
+                response.competitorMentions.total > 0 && (
+                  <Collapse
+                    size="small"
+                    items={[
+                      {
+                        key: "competitor-mentions",
+                        label: `Detected competitor mentions (${response.competitorMentions.total})`,
+                        children: (
+                          <Flex vertical gap={token.marginSM}>
+                            <Typography.Text type="secondary">
+                              Literal competitor-name occurrences in this
+                              answer, matched without regard to case. Prompts,
+                              source metadata, URLs and email addresses are
+                              excluded.
+                            </Typography.Text>
+                            {response.competitorMentions.brands.flatMap(
+                              (brand) =>
+                                brand.matches.map((mention) => (
+                                  <Flex
+                                    key={`${brand.brandName}-${mention.start}-${mention.end}`}
+                                    vertical
+                                    gap={token.marginXS}
+                                  >
+                                    <Space wrap>
+                                      <Tag
+                                        className={styles.wrapAnywhere}
+                                        style={{ whiteSpace: "normal" }}
+                                      >
+                                        {brand.brandName}
+                                      </Tag>
+                                      <Typography.Text type="secondary">
+                                        Characters {mention.start + 1}–
+                                        {mention.end}
+                                      </Typography.Text>
+                                    </Space>
+                                    <Typography.Text
+                                      className={styles.wrapAnywhere}
+                                    >
+                                      {mention.text}
+                                    </Typography.Text>
+                                  </Flex>
+                                )),
+                            )}
+                          </Flex>
+                        ),
+                      },
+                    ]}
+                  />
+                )}
               {response.error && (
                 <Alert
                   type="error"

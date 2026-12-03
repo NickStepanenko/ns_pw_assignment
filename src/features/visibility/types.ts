@@ -18,6 +18,7 @@ export type RunInput = {
   prompts: string[];
   providers: ProviderId[];
   region?: RunRegion | null;
+  competitorBrands?: string[];
 };
 export type NewRunInput = Pick<RunInput, "prompts" | "providers"> & {
   projectId: string;
@@ -33,6 +34,7 @@ export type Project = {
   runCount: number;
   region?: RunRegion | null;
   scheduleTimeZone?: string | null;
+  competitorBrands?: string[];
 };
 export type ScheduleInput = {
   enabled: boolean;
@@ -64,6 +66,14 @@ export type BrandMentions = {
   websiteCount: number;
   total: number;
   matches: BrandMention[];
+};
+export type CompetitorMentions = {
+  total: number;
+  brands: {
+    brandName: string;
+    total: number;
+    matches: Pick<BrandMention, "text" | "start" | "end">[];
+  }[];
 };
 export type Usage = {
   inputTokens: number | null;
@@ -101,6 +111,7 @@ export type ProviderResponse = {
   error: string | null;
   searchEnabled: boolean;
   brandMentions?: BrandMentions;
+  competitorMentions?: CompetitorMentions;
 };
 export type PageSnapshot = {
   url: string;
@@ -160,6 +171,7 @@ export type ProviderAssessment = {
   verdictCounts: Record<Verdict, number>;
 };
 type Recommendation = {
+  kind?: "website-correction" | "investigation";
   priority: "high" | "medium" | "low";
   title: string;
   description: string;
@@ -237,6 +249,7 @@ export type RunSummary = {
   brandName: string;
   brandUrl: string;
   region?: RunRegion | null;
+  competitorBrands?: string[];
   createdAt: string;
   status: "queued" | "running" | "completed" | "partial" | "failed";
   providers: ProviderId[];

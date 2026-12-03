@@ -68,7 +68,7 @@ export async function queueAnalysis(
         includeInternalLinks,
         usage: toJson(unknownUsage),
         request: toJson({
-          analysisVersion: "projects-regional-factuality-v3",
+          analysisVersion: "projects-grounded-recommendations-v4",
           brandName: run.brandName,
           brandUrl: run.brandUrl,
           region: runInputSchema.parse(run.input).region ?? null,

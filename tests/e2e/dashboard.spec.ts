@@ -636,6 +636,79 @@ test("renders repeated headings and duplicate saved results without React key er
   expect(keyErrors).toEqual([]);
 });
 
+test("recommendations distinguish verification from website conflicts without relabelling legacy advice", async ({
+  page,
+}) => {
+  const browserErrors: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") browserErrors.push(message.text());
+  });
+  page.on("pageerror", (error) => browserErrors.push(error.message));
+  const run = structuredClone(fixture);
+  run.analysis!.recommendations.push(
+    {
+      kind: "investigation",
+      priority: "low",
+      title: "Verify regional pricing and availability",
+      description:
+        "Check the Netherlands checkout before drawing conclusions about local prices. The captured USD prices do not establish a website error.",
+      evidenceUrls: ["https://northstar.example/shipping"],
+    },
+    {
+      kind: "website-correction",
+      priority: "high",
+      title: "Reconcile conflicting delivery charges",
+      description:
+        "The captured delivery pages state different charges for the same service.",
+      evidenceUrls: ["https://northstar.example/shipping"],
+    },
+  );
+  await mockApi(page, run);
+  await page.goto("/");
+  const analysis = page.getByRole("tabpanel", {
+    name: "Analysis & claims",
+    exact: true,
+  });
+  await expect(
+    analysis.getByText("Verification needed", { exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    analysis.getByText("Website conflict", { exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    analysis.getByText("Verify regional pricing and availability", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    analysis.getByText("Reconcile conflicting delivery charges", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    analysis.getByText("Clarify delivery pricing", { exact: true }),
+  ).toBeVisible();
+  await expect(analysis.getByText("low priority", { exact: true })).toHaveCount(
+    1,
+  );
+  await expect(
+    analysis.getByText("high priority", { exact: true }),
+  ).toHaveCount(2);
+  await analysis.screenshot({
+    path: "/private/tmp/ns-pw-recommendation-kinds-desktop.png",
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await analysis.screenshot({
+    path: "/private/tmp/ns-pw-recommendation-kinds-mobile.png",
+  });
+  expect(browserErrors).toEqual([]);
+});
+
 test("new-run modal preserves drafts and guards submission until a failed request can be retried", async ({
   page,
 }) => {

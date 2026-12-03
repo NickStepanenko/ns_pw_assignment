@@ -11,6 +11,11 @@ import {
 } from "antd";
 import type { Project } from "../types";
 import {
+  MAX_COMPETITOR_BRANDS,
+  MAX_COMPETITOR_BRAND_LENGTH,
+  parseCompetitorBrands,
+} from "../competitor-brands";
+import {
   countryOptions,
   currencyCodes,
   regionDefaults,
@@ -20,11 +25,17 @@ import { PromptFields } from "./prompt-fields";
 
 type ProjectValues = Pick<
   Project,
-  "brandName" | "brandUrl" | "description" | "prompts" | "region"
+  | "brandName"
+  | "brandUrl"
+  | "description"
+  | "prompts"
+  | "region"
+  | "competitorBrands"
 >;
-type FormValues = Omit<ProjectValues, "prompts"> & {
+type FormValues = Omit<ProjectValues, "prompts" | "competitorBrands"> & {
   prompts: { text: string }[];
   customRegion: boolean;
+  competitorBrands: string;
 };
 
 const timeZones = [
@@ -72,6 +83,7 @@ export function ProjectForm({
         brandName: project?.brandName ?? "",
         brandUrl: project?.brandUrl ?? "",
         description: project?.description ?? "",
+        competitorBrands: (project?.competitorBrands ?? []).join("; "),
         prompts: (project?.prompts ?? []).map((text) => ({ text })),
         customRegion: Boolean(project?.region),
         region: defaultRegion ?? {
@@ -86,6 +98,9 @@ export function ProjectForm({
           brandName: values.brandName,
           brandUrl: values.brandUrl,
           description: values.description?.trim() ?? "",
+          competitorBrands: parseCompetitorBrands(
+            values.competitorBrands ?? "",
+          ),
           prompts: (values.prompts ?? []).map((prompt) => prompt.text.trim()),
           region: values.customRegion ? values.region : null,
         })
@@ -149,6 +164,35 @@ export function ProjectForm({
           showCount
           autoSize={{ minRows: 2, maxRows: 5 }}
           placeholder="Describe what this project tracks."
+        />
+      </Form.Item>
+      <Form.Item
+        name="competitorBrands"
+        label="Competitor brands"
+        extra="Separate brands with semicolons, e.g. OpenAI; Google; Perplexity. Up to 30 names; later edits apply to new runs."
+        rules={[
+          {
+            validator: async (_, value: string) => {
+              const names = parseCompetitorBrands(value ?? "");
+              if (names.length > MAX_COMPETITOR_BRANDS)
+                throw new Error(
+                  `Enter no more than ${MAX_COMPETITOR_BRANDS} competitor brands.`,
+                );
+              if (
+                names.some((name) => name.length > MAX_COMPETITOR_BRAND_LENGTH)
+              )
+                throw new Error(
+                  `Each competitor brand must be ${MAX_COMPETITOR_BRAND_LENGTH} characters or fewer.`,
+                );
+            },
+          },
+        ]}
+      >
+        <Input.TextArea
+          aria-label="Competitor brands"
+          maxLength={MAX_COMPETITOR_BRANDS * (MAX_COMPETITOR_BRAND_LENGTH + 2)}
+          autoSize={{ minRows: 2, maxRows: 4 }}
+          placeholder="OpenAI; Google; Perplexity"
         />
       </Form.Item>
       <Typography.Title level={5}>Regional context</Typography.Title>
