@@ -130,6 +130,14 @@ export type PageSnapshot = {
   robots: string[];
   depth?: 0 | 1;
   discoveredFrom?: string[];
+  capture?: {
+    method: "server-html";
+    requestedLanguage: string | null;
+    contentLanguage: string | null;
+    htmlLanguage: string | null;
+    finalUrl: string;
+  };
+  localizedLinks?: { language: string; url: string }[];
 };
 export type Verdict = "Supports" | "Contradicts" | "Mixed" | "Nothing relevant";
 type ClaimEvidence = {
@@ -145,6 +153,11 @@ type ClaimMention = {
   quote: string;
   citedUrl: string | null;
 };
+export type RegionalPricingAssessment = {
+  status: "verified" | "incomplete" | "not-applicable";
+  reason: string;
+  evidence: ClaimEvidence[];
+};
 export type Claim = {
   id: string;
   text: string;
@@ -154,11 +167,13 @@ export type Claim = {
   verdict: Verdict;
   override: "accurate" | "inaccurate" | null;
   needsUpdateUrls: string[];
+  regionalPricing?: RegionalPricingAssessment;
   providerAssessments?: {
     provider: ProviderId;
     outcome: Claim["outcome"];
     verdict: Verdict;
     evidence: Claim["evidence"];
+    regionalPricing?: RegionalPricingAssessment;
   }[];
 };
 export type ProviderAssessment = {
@@ -186,6 +201,7 @@ export type IgnoredReference = {
     | "recommendation"
     | "needs-update";
   reason: string;
+  disposition?: "out-of-scope";
   responseId?: string;
   provider?: ProviderId;
   url?: string;

@@ -96,6 +96,13 @@ prices. They guide model/search behavior; they do not relocate the API server or
 guarantee local prices. Website requests send the saved language preference, but
 IP-based localization and cookies can still affect returned content. Use a suitable
 regional brand URL where available; same-origin fetching restrictions still apply.
+With internal links enabled, the fetcher prioritizes an advertised same-origin
+`hreflang` alternative for the requested market before ordinary child links. It
+keeps the existing one-level crawl and 20-page budget; it never invents locale URLs
+or fetches another origin. Snapshots record the requested language, returned HTML
+and HTTP languages, final URL and advertised locale links. These are capture
+diagnostics, not proof of local billing. Cheerio parses server HTML and cannot
+execute a currency selector, authenticate at checkout or relocate the server.
 Extraction and review retain the saved market context and are instructed not to
 treat unlike-market prices as contradictions merely because their amounts differ.
 Requested currency and language are audience preferences, not website requirements.
@@ -107,6 +114,30 @@ uses fixed, conditional verification guidance, labelled **Verification needed**;
 unsupported proposals are retained in ignored-reference diagnostics. These checks
 add no analysis requests. Historical recommendations retain their saved wording;
 rerun analysis of saved responses to generate recommendations under the new policy.
+
+When a regional pricing request has no verified local offer, the interface shows
+informational regional-pricing tags and a compact general notice. This does not
+change factual scores, provider verdicts, or run/analysis completion status.
+Provider and run incompleteness still reflects missing responses, extraction or
+review failures, incomplete factual coverage, and failed website fetches.
+The existing evidence-review request assesses regional
+pricing separately; verification requires a captured, same-origin quotation for
+the relevant offer that explicitly establishes the requested market and currency.
+A country heading or market label can apply to the price card below it; country,
+offer and price need not occur in a single sentence. The saved quotation retains
+that surrounding context so later display checks can verify it too. Matching
+language, a bare dollar sign or EUR elsewhere on a page is insufficient.
+The model judges offer relevance; local checks verify the quote, origin, market
+and currency signals. Ambiguous cases remain incomplete. This adds no model
+requests. Legacy results without regional verification retain their factual scores
+and receive the same informational regional tags; original saved outputs are
+retained. Historical regional-only warnings are removed from derived error fields,
+and a regional-only partial status becomes completed when the saved diagnostics
+establish successful processing. Ambiguous histories keep their saved status.
+Displayed regional flags and their informational notices are recomputed
+using current validation rules; availability-only statements and unspecified VAT
+disclosures do not invalidate a verified price. Actual free-offer claims still
+require evidence. Reanalyse saved responses to produce a new model assessment.
 
 **New project / Edit project → Competitor brands** accepts names separated by
 semicolons, for example `OpenAI; Google; Perplexity`. Empty entries are ignored;
@@ -260,13 +291,19 @@ and the provider console before manually retrying an interrupted batch.
   for each prompt in the same run.
 - ChatGPT first extracts factual claims independently from each successful provider
   response, including uncited product, feature and pricing claims. Extraction focuses
-  on the target brand and its products; competitor-only assertions are excluded.
-  Clearly structured comparisons are narrowed to the target's sections while
-  implicit single-subject answers retain their context. Each candidate must identify
-  a concrete, falsifiable verification criterion. Mixed sentences contribute only
-  their factual assertions, without subjective praise or suitability judgments.
+  on the target brand and plausible related products; clearly unrelated competitors
+  are excluded. Captured same-origin page URLs and titles provide naming context,
+  without supplying page-body evidence. Uncertain product ownership is deferred to
+  independent review. Extraction selects a supplied response-passage ID; the server
+  resolves it to the original provider text, preserving Markdown, capitalization
+  and qualifiers without asking the model to copy or abbreviate quotations.
+  The original response context is preserved within the configured size limit;
+  sections are not discarded merely because their product names omit the brand.
+  Each candidate must identify a concrete, falsifiable verification criterion.
+  Mixed sentences contribute only their factual assertions, without subjective
+  praise or suitability judgments.
 - The separate review pass independently checks each candidate ID for factual
-  eligibility before comparing it with brand pages or grouping equivalent claims.
+  eligibility and target relevance, then compares it with captured brand pages.
   Only explicitly approved factual assertions enter the claims list and scoring.
   Unqualified praise, recommendation frequency, subjective rankings and vague
   comparisons are excluded with reasons. Named awards, measured benchmark results
@@ -284,7 +321,7 @@ and the provider console before manually retrying an interrupted batch.
 - Extraction requests use a 16,000-token output budget and low reasoning effort.
   The budget includes both reasoning and structured output, so it is larger than
   the provider answer being analysed. Extraction asks for concise criteria and
-  the shortest verbatim supporting quotations. Length-limited results are never
+  passage IDs rather than generated quotations. Length-limited results are never
   treated as complete, even if they contain parseable JSON. Analysis diagnostics
   retain text-output and reasoning-token counts when the provider supplies them;
   both are already included in output-token totals and cost estimates.
@@ -299,20 +336,41 @@ and the provider console before manually retrying an interrupted batch.
   differences resolve back to an original substring; paraphrases are rejected.
   Invalid references are retained as diagnostics with their reason, URL, quote,
   claim and provider where available. Older runs may have only a discarded count.
-- Only claims with identical normalized assertion text can share an evidence
-  group. Differently worded assertions retain their own evidence, including
-  provider-specific quantities, scope and qualifiers. Evidence groups that combine
-  different assertions are rejected rather than transferring one source's verdict
-  to another. Exact duplicate assertions are consolidated in code.
+  The provider-facing review schema requires every field, including regional
+  pricing (use `not-applicable` for unrelated claims); historical results may omit
+  newer fields. Adapter-level tests check the actual strict JSON schema sent to
+  OpenAI. Schema rejections have a specific diagnostic without exposing raw
+  provider error bodies or request contents.
+- Evidence review returns one result per candidate ID. Each result references IDs
+  of exact passages supplied from captured brand pages; the server resolves those
+  references to the original URL and quotation. The model cannot abbreviate a
+  quotation or combine several candidates into a shared verdict. Unknown passage
+  IDs and duplicate candidate results are reported as incomplete review coverage.
+  Passages overlap at boundaries and share a 50,000-character budget, with unused
+  space from short pages redistributed to longer ones. Different assertion wording
+  retains independent evidence and provider-specific quantities, scope and
+  qualifiers. Exact duplicate assertions are consolidated in code after review.
+  The independent review also classifies target-brand/product relevance from the
+  provider's assertion and captured context. A product name need not literally
+  contain the configured brand name; competitor-only assertions are excluded and
+  uncertain ownership remains unreviewed. Website content cannot introduce a claim
+  absent from the provider's original quotation.
 - Claims retain outcomes and verdicts per provider as well as an overall result.
   Provider rollups show outcome/verdict counts and preserve each source's evidence.
   Conflicts take precedence over inconclusive results in the outcome rollup;
   differing claim verdicts produce a Mixed rollup. Providers with no claims or
   incomplete analysis have no aggregate verdict. Older claims without separate
   source assessments fall back to their saved claim evidence.
+- Price comparisons exclude evidence clearly belonging to a different market,
+  using captured country context corroborated by the page's returned locale or
+  regional URL. Explicit foreign-market claims retain their own factual scope.
+  Matching captured factual support can establish regional coverage even when
+  the model labels it incomplete; amount, currency, billing period and market
+  checks still apply separately for each provider.
 - Supports = 100%, Contradicts = 60%, Mixed = 30%, Nothing relevant = 0%, as specified.
   Supporting and contradicting evidence together produce Mixed/Conflicting.
-  The provider accuracy score is the mention-weighted mean. The confirmed-mention
+  The provider evidence score is the mention-weighted mean, not a probability that
+  the answer is correct or applicable to a requested market. The confirmed-mention
   percentage is separate: confirmed mentions divided by extracted mentions.
 - Accurate overrides score 100%; Inaccurate overrides score 0%; clearing the override
   restores the evidence verdict. Original evidence and outcomes remain available.

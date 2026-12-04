@@ -68,7 +68,7 @@ export async function queueAnalysis(
         includeInternalLinks,
         usage: toJson(unknownUsage),
         request: toJson({
-          analysisVersion: "projects-grounded-recommendations-v4",
+          analysisVersion: "projects-informational-pricing-v14",
           brandName: run.brandName,
           brandUrl: run.brandUrl,
           region: runInputSchema.parse(run.input).region ?? null,
@@ -246,6 +246,7 @@ export async function executeAnalysis(
       {
         includeInternalLinks: execution.includeInternalLinks,
         language: input.region?.language,
+        region: input.region,
       },
     );
     analysisStarted = Date.now();

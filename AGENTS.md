@@ -48,15 +48,11 @@
 - Resolve all newly introduced linting and TypeScript errors.
 - Follow the configured Prettier formatting rules.
 - Follow Dependency Cruiser architectural constraints.
-- Investigate unused files, exports and dependencies reported
-  by Knip.
+- Investigate unused files, exports and dependencies reported by Knip.
 - Do not suppress quality checks to make an implementation pass.
-- Do not modify ESLint, TypeScript, Knip or Dependency Cruiser
-  configurations merely to bypass existing restrictions.
-- Do not use eslint-disable, @ts-ignore or @ts-nocheck without
-  explicit justification.
-- Do not delete code based solely on static analysis results
-  without verifying its usage.
+- Do not modify ESLint, TypeScript, Knip or Dependency Cruiser configurations merely to bypass existing restrictions.
+- Do not use eslint-disable, @ts-ignore or @ts-nocheck without explicit justification.
+- Do not delete code based solely on static analysis results without verifying its usage.
 - Report unresolved quality issues before completing a task.
 
 ## Implementation consistency
@@ -86,11 +82,9 @@
 
 - Use the centralized Ant Design ConfigProvider configuration.
 - Treat theme tokens as the single source of truth for styling.
-- Use Ant Design's theme.useToken() when accessing theme values
-  inside custom components.
+- Use Ant Design's theme.useToken() when accessing theme values inside custom components.
 - Prefer global and component-level theme tokens over CSS overrides.
-- Never hardcode colors, font sizes, shadows or border radii
-  when corresponding theme tokens exist.
+- Never hardcode colors, font sizes, shadows or border radii when corresponding theme tokens exist.
 - Do not override internal Ant Design CSS selectors unnecessarily.
 - Avoid !important declarations.
 - Use CSS Modules for custom styles where necessary.
@@ -112,14 +106,12 @@
 - Use Empty for empty states.
 - Use Result for operation outcomes.
 - Use Tag and Badge for meaningful statuses.
-- Use App.useApp() for messages, notifications and modal actions
-  to preserve theme context.
+- Use App.useApp() for messages, notifications and modal actions to preserve theme context.
 
 ## Component architecture
 
 - Reuse existing application components before creating new ones.
-- Do not create wrapper components around Ant Design primitives
-  unless they provide meaningful reusable behavior.
+- Do not create wrapper components around Ant Design primitives unless they provide meaningful reusable behavior.
 - Prefer component composition over inheritance.
 - Keep business logic outside presentational components.
 - Avoid duplicating component configurations across features.
@@ -150,15 +142,13 @@
 
 ## Interaction states
 
-- Every asynchronous operation must support loading, success,
-  error and empty states.
+- Every asynchronous operation must support loading, success, error and empty states.
 - Support partial results when individual AI providers fail.
 - Prevent duplicate submissions.
 - Preserve existing results while refreshing where appropriate.
 - Provide actionable error messages.
 - Use consistent confirmation patterns for destructive actions.
-- Do not rely exclusively on notifications to display important
-  persistent errors.
+- Do not rely exclusively on notifications to display important persistent errors.
 
 ## Accessibility
 

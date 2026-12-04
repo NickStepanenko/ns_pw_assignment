@@ -12,6 +12,11 @@ import {
   detectCompetitorMentions,
 } from "./brand-mentions";
 import { getProviderAssessments } from "./scoring";
+import { isRegionalOnlyPartial } from "./analysis-status";
+import {
+  getClaimRegionalPricing,
+  refreshRegionalPricingNotice,
+} from "./regional-pricing";
 import { RequestError } from "./http";
 import { regionDefaults } from "./regional-context";
 import { competitorBrandsSchema, regionSchema } from "./validation";
@@ -35,8 +40,29 @@ type RunRow = Awaited<
 >;
 export const toJson = (value: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
-function summary(row: RunRow): RunSummary {
+function summary(
+  row: RunRow,
+  execution?: Pick<
+    AnalysisExecution,
+    "error" | "pageCount" | "successfulPageCount"
+  > & { status: string },
+): RunSummary {
   const input = row.input as RunInput;
+  const analysis = row.analysis as Analysis | null;
+  const region = input.region == null ? null : regionSchema.parse(input.region);
+  const completed =
+    !row.analysisStatus &&
+    execution &&
+    ["completed", "partial"].includes(execution.status) &&
+    !refreshRegionalPricingNotice(execution.error, null) &&
+    isRegionalOnlyPartial({
+      status: row.status,
+      error: row.error,
+      analysis,
+      pageCount: execution.pageCount,
+      successfulPageCount: execution.successfulPageCount,
+      input,
+    });
   return {
     id: row.id,
     projectId: row.projectId,
@@ -46,23 +72,49 @@ function summary(row: RunRow): RunSummary {
     brandName: row.brandName,
     brandUrl: row.brandUrl,
     createdAt: row.createdAt.toISOString(),
-    status: row.status as RunSummary["status"],
+    status: completed ? "completed" : (row.status as RunSummary["status"]),
     prompts: input.prompts,
     providers: input.providers,
     competitorBrands: competitorBrandsSchema.parse(
       input.competitorBrands ?? [],
     ),
-    region: input.region == null ? null : regionSchema.parse(input.region),
+    region,
   };
 }
 export async function listRuns(projectId?: string) {
-  return (
-    await getPrisma().visibilityRun.findMany({
-      where: projectId ? { projectId } : undefined,
-      orderBy: { createdAt: "desc" },
-      take: 100,
-    })
-  ).map(summary);
+  const db = getPrisma();
+  const rows = await db.visibilityRun.findMany({
+    where: projectId ? { projectId } : undefined,
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+  const executionIds = rows.flatMap((row) =>
+    row.currentAnalysisExecutionId ? [row.currentAnalysisExecutionId] : [],
+  );
+  const executions = executionIds.length
+    ? await db.analysisExecution.findMany({
+        where: { id: { in: executionIds } },
+        select: {
+          id: true,
+          status: true,
+          error: true,
+          pageCount: true,
+          successfulPageCount: true,
+        },
+      })
+    : [];
+  const byId = new Map(
+    executions.map((execution) => [
+      execution.id,
+      {
+        ...execution,
+        status: execution.status as AnalysisExecution["status"],
+      },
+    ]),
+  );
+  return rows.map((row) =>
+    summary(row, byId.get(row.currentAnalysisExecutionId ?? "")),
+  );
 }
 export async function createRun(request: NewRunInput) {
   return getPrisma().$transaction(async (db) => {
@@ -158,11 +210,29 @@ export async function getRun(
     (page) => !isBrandUrl(page.url, row.brandUrl),
   );
   const detail: RunDetail = {
-    ...summary(row),
+    ...summary(
+      row,
+      executions.find((item) => item.id === row.currentAnalysisExecutionId),
+    ),
     selectedExecutionId: execution?.id ?? null,
     analysisExecutions: executions.map((value) => ({
       ...value,
-      status: value.status as AnalysisExecution["status"],
+      status: isRegionalOnlyPartial({
+        status: value.status,
+        error: value.error,
+        analysis:
+          value.id === execution?.id
+            ? analysis
+            : value.id === row.currentAnalysisExecutionId
+              ? (row.analysis as Analysis | null)
+              : undefined,
+        pageCount: value.pageCount,
+        successfulPageCount: value.successfulPageCount,
+        events: value.events as AnalysisStep[],
+      })
+        ? "completed"
+        : (value.status as AnalysisExecution["status"]),
+      error: refreshRegionalPricingNotice(value.error, null),
       createdAt: value.createdAt.toISOString(),
       startedAt: value.startedAt?.toISOString() ?? null,
       completedAt: value.completedAt?.toISOString() ?? null,
@@ -231,15 +301,40 @@ export async function getRun(
           hadExternalSnapshots,
         )
       : null,
-    error: execution ? execution.error : row.error,
+    error: refreshRegionalPricingNotice(
+      execution ? execution.error : row.error,
+      null,
+    ),
   };
-  if (detail.analysis)
+  if (detail.analysis) {
+    // Re-evaluate derived regional flags on read without rewriting the saved
+    // model result. Historical classifications must not keep obsolete warnings.
+    detail.analysis.claims = detail.analysis.claims.map((claim) => ({
+      ...claim,
+      regionalPricing: getClaimRegionalPricing(claim, detail.region),
+      providerAssessments: claim.providerAssessments?.map((assessment) => ({
+        ...assessment,
+        regionalPricing: getClaimRegionalPricing(
+          {
+            ...claim,
+            evidence: assessment.evidence,
+            regionalPricing: assessment.regionalPricing,
+          },
+          detail.region,
+        ),
+      })),
+    }));
+    detail.analysis.error = refreshRegionalPricingNotice(
+      detail.analysis.error,
+      null,
+    );
     detail.analysis.providerAssessments = getProviderAssessments(
       detail.analysis,
       detail.responses,
       detail.providers,
       detail.prompts.length,
     );
+  }
   return detail;
 }
 export async function saveResponse(

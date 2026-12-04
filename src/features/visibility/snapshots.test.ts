@@ -211,10 +211,10 @@ test("language preference follows same-origin redirects and internal pages witho
         response.headers =
           options.path === "/"
             ? { location: "/nl" }
-            : { "content-type": "text/html" };
+            : { "content-type": "text/html", "content-language": "nl-NL" };
         callback(response);
         body.end(
-          '<main>Lokale prijzen <a href="/prices">Prices</a><a href="https://third-party.example/">Other</a></main>',
+          '<html lang="nl-nl"><main>Lokale prijzen <a href="/prices">Prices</a><a href="https://third-party.example/">Other</a></main></html>',
         );
       });
       return request;
@@ -232,12 +232,161 @@ test("language preference follows same-origin redirects and internal pages witho
       { path: "/prices", language: "nl-NL" },
     ]);
     assert.ok(pages.every((page) => page.status === "succeeded"));
+    assert.deepEqual(pages[0].capture, {
+      method: "server-html",
+      requestedLanguage: "nl-NL",
+      contentLanguage: "nl-NL",
+      htmlLanguage: "nl-NL",
+      finalUrl: `${brandUrl}nl`,
+    });
+    assert.equal(pages[1].capture?.finalUrl, `${brandUrl}prices`);
     await assert.rejects(() =>
       collectSnapshots([brandUrl], brandUrl, {
         language: "en\r\nX-Header: injected",
       }),
     );
     assert.equal(requests.length, 3);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("snapshots retain only valid same-origin advertised locale links", () => {
+  const page = extractSnapshot(
+    `<html lang="en-gb"><head>
+      <link rel="alternate" hreflang="nl-nl" href="nl#pricing">
+      <link rel="alternate" hreflang="nl-NL" href="nl#duplicate">
+      <link rel="ALTERNATE stylesheet" hreflang="en-NL" href="/english-nl">
+      <link rel="alternate" hreflang="x-default" href="/pricing">
+      <link rel="alternate" hreflang="en_US" href="/invalid">
+      <link rel="canonical" hreflang="nl-NL" href="/not-alternate">
+      <link rel="alternate" hreflang="nl-NL" href="https://other.example/nl">
+      <link rel="alternate" hreflang="nl-NL" href="http://brand.example/nl">
+      <link rel="alternate" hreflang="nl-NL" href="https://sub.brand.example/nl">
+      <link rel="alternate" hreflang="nl-NL" href="https://user:pass@brand.example/nl">
+    </head><body><main>Pricing</main></body></html>`,
+    `${brandUrl}pricing`,
+    `${brandUrl}store/pricing`,
+  );
+  assert.deepEqual(page.localizedLinks, [
+    { language: "nl-NL", url: `${brandUrl}store/nl` },
+    { language: "en-NL", url: `${brandUrl}english-nl` },
+    { language: "x-default", url: `${brandUrl}pricing` },
+  ]);
+  assert.deepEqual(page.capture, {
+    method: "server-html",
+    requestedLanguage: null,
+    contentLanguage: null,
+    htmlLanguage: "en-GB",
+    finalUrl: `${brandUrl}store/pricing`,
+  });
+});
+
+test("target-market locale is prioritized over other countries and ordinary links within the shared budget", async (context) => {
+  const links = Array.from({ length: 25 }, (_, index) => `/linked-${index}`);
+  const requests = mockPages(context, {
+    "/": `<html lang="en"><head>
+      <link rel="alternate" hreflang="en-GB" href="/uk">
+      <link rel="alternate" hreflang="nl-NL" href="/nl">
+      <link rel="alternate" hreflang="en-NL" href="/english-nl">
+      <link rel="alternate" hreflang="en" href="/generic">
+      <link rel="alternate" hreflang="en-NL" href="https://other.example/nl">
+    </head><main>Home${links.map((path) => `<a href="${path}">${path}</a>`).join("")}</main></html>`,
+    "/english-nl": `<head><link rel="alternate" hreflang="en-NL" href="/grandchild"></head><main>EUR pricing<a href="/grandchild">More</a></main>`,
+    ...Object.fromEntries(
+      links.map((path) => [path, "<main>Linked evidence</main>"]),
+    ),
+  });
+  try {
+    const pages = await collectSnapshots([brandUrl], brandUrl, {
+      includeInternalLinks: true,
+      region: {
+        countryCode: "NL",
+        currency: "EUR",
+        language: "en-GB",
+        timeZone: "Europe/Amsterdam",
+      },
+    });
+    assert.equal(requests.length, 20);
+    assert.deepEqual(requests.slice(0, 2), ["/", "/english-nl"]);
+    assert.ok(
+      !requests.some((path) =>
+        ["/uk", "/nl", "/generic", "/grandchild"].includes(path),
+      ),
+    );
+    const localized = pages.find(
+      (page) => page.url === `${brandUrl}english-nl`,
+    )!;
+    assert.equal(localized.depth, 1);
+    assert.deepEqual(localized.discoveredFrom, [brandUrl]);
+    assert.equal(localized.capture?.requestedLanguage, "en-GB");
+    assert.equal(localized.capture?.contentLanguage, null);
+    assert.deepEqual(localized.localizedLinks, [
+      { language: "en-NL", url: `${brandUrl}grandchild` },
+    ]);
+    assert.equal(
+      pages.filter((page) => page.status === "succeeded").length,
+      20,
+    );
+    assert.ok(
+      pages
+        .filter((page) => page.status === "failed")
+        .every((page) => page.error?.includes("20-page per-analysis limit")),
+    );
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("locale discovery respects the internal-link toggle and chooses the target country before generic language", async (context) => {
+  const requests = mockPages(context, {
+    "/": `<head><link rel="alternate" hreflang="en-GB" href="/uk"><link rel="alternate" hreflang="en" href="/english"><link rel="alternate" hreflang="nl-NL" href="/nl"></head><main>Home</main>`,
+    "/nl": '<html lang="nl"><main>Lokale prijzen</main></html>',
+  });
+  const region = {
+    countryCode: "NL",
+    currency: "EUR",
+    language: "en-GB",
+    timeZone: "Europe/Amsterdam",
+  };
+  try {
+    const direct = await collectSnapshots([brandUrl], brandUrl, { region });
+    assert.deepEqual(requests, ["/"]);
+    assert.equal(direct[0].localizedLinks?.length, 3);
+    requests.length = 0;
+    const pages = await collectSnapshots([brandUrl], brandUrl, {
+      region,
+      includeInternalLinks: true,
+    });
+    assert.deepEqual(requests, ["/", "/nl"]);
+    assert.equal(pages[1].capture?.requestedLanguage, "en-GB");
+    assert.equal(pages[1].capture?.htmlLanguage, "nl");
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("unmatched advertised locales never fabricate regional pages or currency conversions", async (context) => {
+  const requests = mockPages(context, {
+    "/": `<html lang="en"><head><link rel="alternate" hreflang="en" href="/"><link rel="alternate" hreflang="de" href="/de"><link rel="alternate" hreflang="en-GB" href="/uk"><link rel="alternate" hreflang="x-default" href="/fallback"></head><main>Pro $20 per month.</main></html>`,
+  });
+  try {
+    const pages = await collectSnapshots([brandUrl], brandUrl, {
+      includeInternalLinks: true,
+      region: {
+        countryCode: "NL",
+        currency: "EUR",
+        language: "en-GB",
+        timeZone: "Europe/Amsterdam",
+      },
+    });
+    assert.deepEqual(requests, ["/"]);
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].text, "Pro $20 per month.");
+    assert.equal(pages[0].capture?.htmlLanguage, "en");
   } finally {
     context.mock.restoreAll();
     syncBuiltinESMExports();

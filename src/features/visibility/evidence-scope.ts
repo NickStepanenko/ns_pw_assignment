@@ -24,6 +24,13 @@ export function scopeSnapshot(page: PageSnapshot, brandUrl: string) {
         ? normalizePageUrl(page.canonicalUrl)
         : null,
     internalLinks: brandUrls(page.internalLinks, brandUrl),
+    localizedLinks: page.localizedLinks?.filter((link) =>
+      isBrandUrl(link.url, brandUrl),
+    ),
+    capture:
+      page.capture && isBrandUrl(page.capture.finalUrl, brandUrl)
+        ? page.capture
+        : undefined,
   };
 }
 
@@ -44,6 +51,12 @@ export function resolveClaimEvidence(claim: Claim, brandUrl: string): Claim {
           : "Nothing relevant";
   return {
     ...claim,
+    regionalPricing: claim.regionalPricing && {
+      ...claim.regionalPricing,
+      evidence: claim.regionalPricing.evidence.filter((item) =>
+        isBrandUrl(item.url, brandUrl),
+      ),
+    },
     providerAssessments: claim.providerAssessments
       ?.filter((assessment) =>
         claim.mentions.some(
@@ -64,6 +77,12 @@ export function resolveClaimEvidence(claim: Claim, brandUrl: string): Claim {
           evidence: scoped.evidence,
           verdict: scoped.verdict,
           outcome: scoped.outcome,
+          regionalPricing: assessment.regionalPricing && {
+            ...assessment.regionalPricing,
+            evidence: assessment.regionalPricing.evidence.filter((item) =>
+              isBrandUrl(item.url, brandUrl),
+            ),
+          },
         };
       }),
     mentions: claim.mentions.map((mention) => ({
@@ -109,9 +128,11 @@ export function scopeStoredAnalysis(
     analysis.claims.some((claim) =>
       [
         ...claim.evidence,
-        ...(claim.providerAssessments ?? []).flatMap(
-          (assessment) => assessment.evidence,
-        ),
+        ...(claim.regionalPricing?.evidence ?? []),
+        ...(claim.providerAssessments ?? []).flatMap((assessment) => [
+          ...assessment.evidence,
+          ...(assessment.regionalPricing?.evidence ?? []),
+        ]),
       ].some((item) => !isBrandUrl(item.url, brandUrl)),
     ) ||
     analysis.recommendations.some((recommendation) =>

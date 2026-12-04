@@ -4,7 +4,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { load } from "cheerio";
 import ipaddr from "ipaddr.js";
-import type { PageSnapshot } from "./types";
+import type { PageSnapshot, RunRegion } from "./types";
 import { brandUrls, isBrandUrl, normalizePageUrl } from "./website-urls";
 
 const MAX_PAGES = 20;
@@ -49,6 +49,41 @@ function absoluteLink(value: string | undefined, base: string): string | null {
   }
 }
 
+function canonicalLanguage(value: string | undefined): string | null {
+  if (!value || value.length > 100) return null;
+  try {
+    return Intl.getCanonicalLocales(value.trim())[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function preferredLocalizedLink(
+  snapshot: PageSnapshot,
+  language: string | undefined,
+  countryCode: string | undefined,
+): string | undefined {
+  if (!language) return undefined;
+  const preferred = new Intl.Locale(language);
+  const country = countryCode?.toUpperCase() ?? preferred.region;
+  let best: { url: string; rank: number } | undefined;
+  for (const link of snapshot.localizedLinks ?? []) {
+    if (link.language === "x-default") continue;
+    const locale = new Intl.Locale(link.language);
+    // A language preference may contain a different country from the selected
+    // market. Never prefer that country's page over the requested market.
+    if (locale.region && locale.region !== country) continue;
+    const sameLanguage =
+      locale.language === preferred.language &&
+      (!preferred.script ||
+        !locale.script ||
+        locale.script === preferred.script);
+    const rank = locale.region ? (sameLanguage ? 3 : 2) : sameLanguage ? 1 : 0;
+    if (rank > (best?.rank ?? 0)) best = { url: link.url, rank };
+  }
+  return best?.url;
+}
+
 export function extractSnapshot(
   html: string,
   requestedUrl: string,
@@ -65,6 +100,20 @@ export function extractSnapshot(
   const title = cleanText($("title").first().text()).slice(0, 1000);
   const description =
     $('meta[name="description"]').attr("content")?.slice(0, 2000) ?? "";
+  const localized = new Map<string, { language: string; url: string }>();
+  $("head link[rel][hreflang][href]").each((_, element) => {
+    const link = $(element);
+    if (!link.attr("rel")?.toLowerCase().split(/\s+/).includes("alternate"))
+      return;
+    const declared = link.attr("hreflang")?.trim();
+    const language =
+      declared?.toLowerCase() === "x-default"
+        ? "x-default"
+        : canonicalLanguage(declared);
+    const url = absoluteLink(link.attr("href"), finalUrl);
+    if (language && url && isBrandUrl(url, requestedUrl))
+      localized.set(JSON.stringify([language, url]), { language, url });
+  });
   const structuredData: unknown[] = [];
   $('script[type="application/ld+json"]').each((_, element) => {
     try {
@@ -141,6 +190,14 @@ export function extractSnapshot(
     descriptions,
     internalLinks,
     robots: robots.filter(Boolean),
+    localizedLinks: [...localized.values()].slice(0, 100),
+    capture: {
+      method: "server-html",
+      requestedLanguage: null,
+      contentLanguage: null,
+      htmlLanguage: canonicalLanguage($("html").attr("lang")),
+      finalUrl: normalizePageUrl(finalUrl),
+    },
   };
 }
 
@@ -181,7 +238,12 @@ async function download(
   brandUrl: string,
   language?: string,
   redirects = 0,
-): Promise<{ html: string; finalUrl: string; robots?: string }> {
+): Promise<{
+  html: string;
+  finalUrl: string;
+  robots?: string;
+  contentLanguage?: string;
+}> {
   if (!isBrandUrl(urlValue, brandUrl))
     throw new Error(
       "Website redirect outside the brand URL origin was blocked.",
@@ -272,6 +334,9 @@ async function download(
             html: Buffer.concat(chunks).toString("utf8"),
             finalUrl: url.href,
             robots: String(response.headers["x-robots-tag"] ?? ""),
+            contentLanguage: String(response.headers["content-language"] ?? "")
+              .trim()
+              .slice(0, 200),
           }),
         );
       },
@@ -284,10 +349,15 @@ async function download(
 export async function collectSnapshots(
   urls: string[],
   brandUrl: string,
-  options: { includeInternalLinks?: boolean; language?: string } = {},
+  options: {
+    includeInternalLinks?: boolean;
+    language?: string;
+    region?: RunRegion | null;
+  } = {},
 ): Promise<PageSnapshot[]> {
-  const language = options.language
-    ? Intl.getCanonicalLocales(options.language)[0]
+  const requestedLanguage = options.language ?? options.region?.language;
+  const language = requestedLanguage
+    ? Intl.getCanonicalLocales(requestedLanguage)[0]
     : undefined;
   const seeds = brandUrls(urls, brandUrl);
   type Target = { url: string; depth: 0 | 1; discoveredFrom?: string[] };
@@ -314,13 +384,19 @@ export async function collectSnapshots(
             brandUrl,
             language,
           );
+          const extracted = extractSnapshot(
+            result.html,
+            url,
+            result.finalUrl,
+            result.robots,
+          );
           snapshots[index] = {
-            ...extractSnapshot(
-              result.html,
-              url,
-              result.finalUrl,
-              result.robots,
-            ),
+            ...extracted,
+            capture: extracted.capture && {
+              ...extracted.capture,
+              requestedLanguage: language ?? null,
+              contentLanguage: result.contentLanguage || null,
+            },
             ...target,
           };
         } catch (error) {
@@ -349,15 +425,34 @@ export async function collectSnapshots(
   );
   if (!options.includeInternalLinks) return snapshots;
   const known = new Set(seeds);
+  for (const snapshot of snapshots)
+    if (snapshot.capture) known.add(snapshot.capture.finalUrl);
   const children = new Map<string, Target>();
+  function addChild(url: string, parent: string) {
+    if (known.has(url)) return;
+    const target = children.get(url);
+    if (target) {
+      if (!target.discoveredFrom!.includes(parent))
+        target.discoveredFrom!.push(parent);
+    } else children.set(url, { url, depth: 1, discoveredFrom: [parent] });
+  }
+  // Advertised locale variants share the one-level budget. Put the best match
+  // from each seed ahead of ordinary internal links, without guessing URLs or
+  // treating hreflang as proof of the prices or billing market on that page.
   for (const snapshot of snapshots) {
     if (snapshot.status !== "succeeded") continue;
-    for (const url of brandUrls(snapshot.internalLinks, brandUrl)) {
-      if (known.has(url)) continue;
-      const target = children.get(url);
-      if (target) target.discoveredFrom!.push(snapshot.url);
-      else children.set(url, { url, depth: 1, discoveredFrom: [snapshot.url] });
-    }
+    const localized = preferredLocalizedLink(
+      snapshot,
+      language,
+      options.region?.countryCode,
+    );
+    if (localized && isBrandUrl(localized, brandUrl))
+      addChild(localized, snapshot.url);
+  }
+  for (const snapshot of snapshots) {
+    if (snapshot.status !== "succeeded") continue;
+    for (const url of brandUrls(snapshot.internalLinks, brandUrl))
+      addChild(url, snapshot.url);
   }
   // This is deliberately one extra pass: links found in children are retained
   // as page metadata but never added to the fetch queue.

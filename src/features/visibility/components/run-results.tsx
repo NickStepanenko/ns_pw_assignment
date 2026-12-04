@@ -31,6 +31,7 @@ import type {
   ProviderId,
   ProviderAssessment,
   RunDetail,
+  RunRegion,
   Verdict,
 } from "../types";
 import styles from "@/app/page.module.css";
@@ -43,6 +44,7 @@ import {
 } from "./presentation";
 
 import { RunNotices } from "./run-notices";
+import { getProviderCoverage } from "../response-coverage";
 import { ResponseMarkdown } from "./response-markdown";
 import { ResponseSources } from "./response-sources";
 import { AnalysisExecutions } from "./analysis-executions";
@@ -50,6 +52,11 @@ import {
   detectBrandMentions,
   detectCompetitorMentions,
 } from "../brand-mentions";
+import {
+  getClaimRegionalPricing,
+  getRegionalPricingSummary,
+  isPricingText,
+} from "../regional-pricing";
 
 type ProviderMetric = {
   provider: ProviderId;
@@ -63,8 +70,11 @@ type ProviderMetric = {
   confirmed: number | null;
   mentions: number;
   claimStatus: string;
+  coverageReason: string;
   costNote: string;
   assessment: ProviderAssessment;
+  regionalIncomplete: boolean;
+  regionalReason: string;
 };
 const verdictLabels: Record<Verdict, string> = {
   Supports: "Supports · 100%",
@@ -92,14 +102,17 @@ function headingEntries(headings: PageSnapshot["headings"]) {
 
 function ClaimDetails({
   claim,
+  region,
   saving,
   onOverride,
 }: {
   claim: Claim;
+  region?: RunRegion | null;
   saving: boolean;
   onOverride: (id: string, override: Claim["override"]) => Promise<void>;
 }) {
   const { token } = theme.useToken();
+  const regionalPricing = getClaimRegionalPricing(claim, region);
   return (
     <Flex vertical gap={token.margin}>
       <Flex wrap gap={token.marginXS}>
@@ -123,6 +136,9 @@ function ClaimDetails({
           <Tag color="processing">Reviewed: {claim.override}</Tag>
         )}
       </Flex>
+      {regionalPricing.status === "verified" && (
+        <Tag color="success">Regional pricing verified</Tag>
+      )}
       <Space wrap>
         <Typography.Text strong>Your review</Typography.Text>
         <Checkbox
@@ -149,8 +165,9 @@ function ClaimDetails({
         {saving && <Spin size="small" aria-label="Saving claim review" />}
       </Space>
       <Typography.Text type="secondary">
-        Your review changes the score to 100% or 0%. Clear the checkbox to
-        restore the evidence-based score.
+        Your review changes the factual evidence score to 100% or 0%. Clear the
+        checkbox to restore the evidence-based score. Local pricing tags are
+        informational and do not change this score.
       </Typography.Text>
       {claim.needsUpdateUrls.length > 0 && (
         <Alert
@@ -225,12 +242,27 @@ function ClaimDetails({
                     claim.providerAssessments?.find(
                       (item) => item.provider === mention.provider,
                     ) ?? claim;
+                  const sourceRegion = getClaimRegionalPricing(
+                    {
+                      ...claim,
+                      evidence: assessment.evidence,
+                      regionalPricing: assessment.regionalPricing,
+                    },
+                    region,
+                  );
                   return (
                     <Flex vertical key={key} gap={token.marginXS}>
                       <Space wrap>
                         <ProviderTag provider={mention.provider} />
                         <Tag>{assessment.outcome}</Tag>
                         <Tag>{assessment.verdict}</Tag>
+                        {sourceRegion.status === "incomplete" && (
+                          <Tooltip
+                            title={`${sourceRegion.reason} Factual scores are unchanged.`}
+                          >
+                            <Tag color="warning">Local price unverified</Tag>
+                          </Tooltip>
+                        )}
                         <Typography.Text type="secondary">
                           {mention.prompt}
                         </Typography.Text>
@@ -270,6 +302,7 @@ export function RunResults({
 }) {
   const { token } = theme.useToken();
   const claims = run.analysis?.claims ?? [];
+  const pricingRequested = run.prompts.some(isPricingText);
   const pageSnapshots = uniqueEntries(
     run.snapshots,
     (snapshot) => snapshot.url,
@@ -312,13 +345,33 @@ export function RunResults({
     const assessment = assessments.find(
       (assessment) => assessment.provider === provider,
     )!;
-    const coverage = run.analysis?.responseCoverage?.filter(
-      (item) => item.provider === provider,
+    const coverage = getProviderCoverage(run.analysis, provider);
+    const sourcePricing = getRegionalPricingSummary(
+      claims
+        .filter((claim) =>
+          claim.mentions.some((mention) => mention.provider === provider),
+        )
+        .map((claim) => {
+          const source = claim.providerAssessments?.find(
+            (item) => item.provider === provider,
+          );
+          return {
+            ...claim,
+            evidence: source ? source.evidence : claim.evidence,
+            regionalPricing: source
+              ? source.regionalPricing
+              : claim.regionalPricing,
+          };
+        }),
+      run.region,
+      pricingRequested,
     );
+    const regionalIncomplete =
+      Boolean(run.analysis) && sourcePricing.status === "incomplete";
     const claimStatus = !run.analysis
       ? "Not analysed"
-      : coverage?.some((item) => item.status === "incomplete")
-        ? "Extraction incomplete"
+      : coverage.incomplete
+        ? "Coverage incomplete"
         : assessment.status === "incomplete"
           ? "Analysis incomplete"
           : "No claims extracted";
@@ -340,7 +393,12 @@ export function RunResults({
           : (score?.confirmedPercentage ?? null),
       mentions: score?.mentions ?? 0,
       claimStatus,
+      coverageReason: [coverage.explanation, ...coverage.reasons]
+        .filter(Boolean)
+        .join(" "),
       assessment,
+      regionalIncomplete,
+      regionalReason: sourcePricing.reason,
       costNote:
         [
           ...new Set(
@@ -356,7 +414,18 @@ export function RunResults({
     {
       title: "Provider",
       key: "provider",
-      render: (_, row) => <ProviderTag provider={row.provider} />,
+      render: (_, row) => (
+        <Space orientation="vertical" size={0}>
+          <ProviderTag provider={row.provider} />
+          {row.regionalIncomplete && (
+            <Tooltip
+              title={`${row.regionalReason} Factual scores are unchanged.`}
+            >
+              <Tag color="warning">Local price unverified</Tag>
+            </Tooltip>
+          )}
+        </Space>
+      ),
     },
     {
       title: "Responses",
@@ -400,6 +469,7 @@ export function RunResults({
         <Tooltip
           title={[
             "Confirmed requires all claims to be confirmed. Any conflict gives Conflicting; otherwise missing evidence gives Inconclusive. Mixed means the claim verdicts differ.",
+            ...(row.coverageReason ? [row.coverageReason] : []),
             ...Object.entries(row.assessment.outcomeCounts).map(
               ([outcome, count]) => `${outcome}: ${count}`,
             ),
@@ -422,18 +492,28 @@ export function RunResults({
       ),
     },
     {
-      title: "Accuracy score",
+      title: "Evidence score",
       key: "score",
       render: (_, row) =>
-        row.score === null ? row.claimStatus : `${row.score.toFixed(1)}%`,
+        row.score === null ? (
+          <Tooltip title={row.coverageReason || row.claimStatus}>
+            <Typography.Text type="secondary">Unavailable</Typography.Text>
+          </Tooltip>
+        ) : (
+          `${row.score.toFixed(1)}%`
+        ),
     },
     {
       title: "Confirmed mentions",
       key: "confirmed",
       render: (_, row) =>
-        row.confirmed === null
-          ? row.claimStatus
-          : `${row.confirmed.toFixed(1)}% of ${row.mentions}`,
+        row.confirmed === null ? (
+          <Tooltip title={row.coverageReason || row.claimStatus}>
+            <Typography.Text type="secondary">Unavailable</Typography.Text>
+          </Tooltip>
+        ) : (
+          `${row.confirmed.toFixed(1)}% of ${row.mentions}`
+        ),
     },
   ];
 
@@ -470,7 +550,11 @@ export function RunResults({
           <Typography.Text type="secondary">
             Scores use Supports 100%, Contradicts 60%, Mixed 30%, and Nothing
             relevant 0%. Provider scores are weighted by claim mentions;
-            confirmed mentions are shown separately.
+            confirmed mentions are shown separately. Scores measure support in
+            captured evidence. Local pricing tags are informational and do not
+            affect factual scores. Provider totals remain unavailable when
+            analysis coverage is incomplete; accepted claims retain their
+            scores.
           </Typography.Text>
           {claims.length === 0 ? (
             <Empty description="No verified claim mentions were extracted. Review the responses and run notices for extraction details." />
@@ -480,13 +564,32 @@ export function RunResults({
                 key: claim.id,
                 label: claim.text,
                 extra: (
-                  <Tag color={claim.override ? "processing" : "default"}>
-                    {getClaimScore(claim)}%
-                  </Tag>
+                  <Space wrap size="small">
+                    <Tag color={claim.override ? "processing" : "default"}>
+                      Evidence: {getClaimScore(claim)}%
+                    </Tag>
+                    {getClaimRegionalPricing(claim, run.region).status ===
+                      "incomplete" && (
+                      <Tooltip
+                        title={`${getClaimRegionalPricing(claim, run.region).reason} Factual scores are unchanged.`}
+                      >
+                        <Tag
+                          color="warning"
+                          style={{
+                            whiteSpace: "normal",
+                            overflowWrap: "anywhere",
+                          }}
+                        >
+                          Local price unverified
+                        </Tag>
+                      </Tooltip>
+                    )}
+                  </Space>
                 ),
                 children: (
                   <ClaimDetails
                     claim={claim}
+                    region={run.region}
                     saving={savingClaims.has(claim.id)}
                     onOverride={onOverride}
                   />
@@ -624,27 +727,37 @@ export function RunResults({
                   },
                   {
                     key: "competitorMentions",
-                    label: "Competitor mentions in answer",
-                    children: !run.competitorBrands?.length ? (
-                      "No competitors tracked for this run"
-                    ) : response.status !== "succeeded" ? (
-                      "Unavailable"
-                    ) : (
-                      <Flex vertical gap={token.marginXXS}>
-                        <Typography.Text>
-                          {response.competitorMentions.total} total
+                    children: (
+                      <Flex
+                        vertical
+                        gap={token.marginXXS}
+                        style={{ width: "100%" }}
+                      >
+                        <Typography.Text type="secondary">
+                          Competitor mentions in answer
                         </Typography.Text>
-                        <Space wrap size="small">
-                          {response.competitorMentions.brands.map((brand) => (
-                            <Tag
-                              key={brand.brandName}
-                              className={styles.wrapAnywhere}
-                              style={{ whiteSpace: "normal" }}
-                            >
-                              {brand.brandName}: {brand.total}
-                            </Tag>
-                          ))}
-                        </Space>
+                        {!run.competitorBrands?.length ? (
+                          <Typography.Text>
+                            No competitors tracked for this run
+                          </Typography.Text>
+                        ) : response.status !== "succeeded" ? (
+                          <Typography.Text>Unavailable</Typography.Text>
+                        ) : (
+                          <Flex wrap align="center" gap={token.marginXS}>
+                            <Typography.Text>
+                              {response.competitorMentions.total} total
+                            </Typography.Text>
+                            {response.competitorMentions.brands.map((brand) => (
+                              <Tag
+                                key={brand.brandName}
+                                className={styles.wrapAnywhere}
+                                style={{ whiteSpace: "normal" }}
+                              >
+                                {brand.brandName}: {brand.total}
+                              </Tag>
+                            ))}
+                          </Flex>
+                        )}
                       </Flex>
                     ),
                   },
@@ -818,6 +931,72 @@ export function RunResults({
                         ? "Internal link, one level"
                         : "Brand or cited page",
                   },
+                  ...(snapshot.capture
+                    ? [
+                        {
+                          key: "captureMethod",
+                          label: "Capture method",
+                          children:
+                            "Server HTML; JavaScript and checkout are not rendered",
+                        },
+                        {
+                          key: "requestedLanguage",
+                          label: "Requested language",
+                          children:
+                            snapshot.capture.requestedLanguage ||
+                            "Not specified",
+                        },
+                        {
+                          key: "contentLanguage",
+                          label: "Response language header",
+                          children:
+                            snapshot.capture.contentLanguage || "Not provided",
+                        },
+                        {
+                          key: "htmlLanguage",
+                          label: "HTML language",
+                          children:
+                            snapshot.capture.htmlLanguage || "Not provided",
+                        },
+                        {
+                          key: "finalUrl",
+                          label: "Final URL",
+                          children: (
+                            <SafeLink url={snapshot.capture.finalUrl} />
+                          ),
+                        },
+                      ]
+                    : [
+                        {
+                          key: "captureMetadata",
+                          label: "Capture metadata",
+                          children: "Not recorded for this saved page",
+                        },
+                      ]),
+                  ...(snapshot.localizedLinks?.length
+                    ? [
+                        {
+                          key: "localizedLinks",
+                          label: "Advertised language pages",
+                          children: (
+                            <Flex vertical gap={token.marginXS}>
+                              {uniqueEntries(snapshot.localizedLinks, (link) =>
+                                JSON.stringify([link.language, link.url]),
+                              ).map(([key, link]) => (
+                                <Space key={key} wrap>
+                                  <Tag>{link.language}</Tag>
+                                  <SafeLink url={link.url} />
+                                </Space>
+                              ))}
+                              <Typography.Text type="secondary">
+                                Language metadata does not verify a country,
+                                billing currency or local checkout price.
+                              </Typography.Text>
+                            </Flex>
+                          ),
+                        },
+                      ]
+                    : []),
                   ...(snapshot.discoveredFrom?.length
                     ? [
                         {

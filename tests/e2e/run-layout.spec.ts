@@ -198,7 +198,7 @@ test("desktop separates run details from results and expands ignored references 
   ).toBeVisible();
   await expect(results.getByText(run.error!, { exact: true })).toHaveCount(0);
   await expect(
-    results.getByText("Extraction incomplete", { exact: true }).first(),
+    results.getByText("Coverage incomplete", { exact: true }).first(),
   ).toBeVisible();
   await page.screenshot({
     path: "/private/tmp/ns-pw-layout-desktop.png",

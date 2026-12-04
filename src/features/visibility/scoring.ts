@@ -7,6 +7,7 @@ import {
   type Analysis,
   type ProviderAssessment,
 } from "./types";
+import { refreshRegionalPricingNotice } from "./regional-pricing";
 
 const verdictScores: Record<Verdict, number> = {
   Supports: 100,
@@ -127,7 +128,8 @@ export function getProviderAssessments(
           expectedResponseCount) ||
       providerResponses.some((response) => response.status === "failed") ||
       coverage?.some((item) => item.status === "incomplete") ||
-      (Boolean(analysis?.error) && analysis?.responseCoverage === undefined) ||
+      (Boolean(refreshRegionalPricingNotice(analysis?.error, null)) &&
+        analysis?.responseCoverage === undefined) ||
       (analysis?.responseCoverage !== undefined &&
         providerResponses.some(
           (response) =>
