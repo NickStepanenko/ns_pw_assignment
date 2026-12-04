@@ -8,7 +8,7 @@ export function ProviderTag({ provider }: { provider: ProviderId }) {
     chatgpt: token.colorSuccessText,
     claude: token.colorWarningText,
     gemini: token.colorPrimaryText,
-    perplexity: token.colorInfoText,
+    perplexity: token.purple,
   };
   return <Tag color={colors[provider]}>{PROVIDER_LABELS[provider]}</Tag>;
 }

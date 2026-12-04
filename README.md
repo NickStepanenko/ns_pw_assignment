@@ -181,6 +181,30 @@ Each execution is provided with a detailed description of the analysis made, cos
 
 Each step appears in the list below the execution information. For each step, users can check the timestamps, total execution time, tokens spent (provided with a detailed token usage description in a popup message), estimated cost and status of the analysis step.
 
+## Future improvements
+
+If I had one more week to work on the app, I would add the following:
+
+- Model and reasoning effort selection - allow users to control the quality of checkups by choosing the model and reasoning effort where supported. Show estimated input and output costs per 10,000 tokens for each provider.
+- Claim analytics - charts and tables to compare results over time:
+  - Overall output quality per model for scheduled runs.
+  - Number of claims per scheduled run, with clickable chart points to show the claims from the selected run.
+  - A list and chart of claims made by AI providers, with the number of mentions per day.
+  - Token usage per model and per run, grouped by day.
+  - Cost per model and per run, grouped by day, with the final analysis cost shown separately.
+  - Run duration per AI provider per day.
+- Brand product alias mapping - connect different names of the same product to improve mention detection.
+- Brand website fetching and caching - fetch all discoverable same-origin links from the brand website and cache the collected data for reuse between runs.
+- Run queue management and cancellation - show queued runs and allow users to remove a queued run or stop an active run.
+- Custom parameters for scheduled runs - allow each schedule to use its own prompts and competitor brands.
+- Own analysis model - replace the current analysis model with my own model for claim extraction and final analysis.
+- Clickable brand mentions - clicking on a detected brand mention should move the page to the exact part of the original response.
+
+## Skipped functionality from technical assignment doc
+
+- "Leans confirmed" / "leans conflicting" when related pages hint without stating it.
+- Check hsitory per claim. That's one of the subjects for my future implementations list.
+
 ## Credentials and model routes
 
 All configuration is documented in `.env.example`; secrets stay in server processes.
