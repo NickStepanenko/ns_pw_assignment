@@ -233,6 +233,8 @@ and [Perplexity SDK integration](https://ai-sdk.dev/providers/ai-sdk-providers/p
 No paid AI request is needed to run the automated tests. Real model execution needs
 your credentials and has provider charges.
 
+**Note**: following sections written by the AI (CODEX with GPT-6 Astra model Ultra effort) based on my initial note (attached to the email) and step-by-step improvements of the app throughout development process.
+
 ### Google Cloud quota troubleshooting
 
 Google's current console calls `aiplatform.googleapis.com` **Agent Platform API**
