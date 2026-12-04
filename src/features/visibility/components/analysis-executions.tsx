@@ -13,8 +13,9 @@ import {
   Typography,
 } from "antd";
 import type { TableProps } from "antd";
-import type { AnalysisExecution, AnalysisStep } from "../types";
+import type { AnalysisExecution, AnalysisStep, Usage } from "../types";
 import { AnalysisCostBreakdown } from "./analysis-cost-breakdown";
+import { HelpPopover } from "./help-popover";
 import {
   formatDuration,
   formatNumber,
@@ -22,6 +23,103 @@ import {
   StatusTag,
 } from "./presentation";
 import styles from "@/app/page.module.css";
+
+function TokenUsage({ usage, label }: { usage: Usage; label: string }) {
+  const hasOutputBreakdown =
+    usage.textOutputTokens != null || usage.reasoningTokens != null;
+  return (
+    <Space size={0}>
+      <Typography.Text
+        className={styles.numeric}
+        style={{ whiteSpace: "nowrap" }}
+      >
+        {formatNumber(usage.totalTokens)}
+      </Typography.Text>
+      <HelpPopover label={label} title="Token breakdown">
+        <Flex vertical gap="small">
+          <Descriptions
+            size="small"
+            column={1}
+            className={styles.numeric}
+            items={[
+              {
+                key: "input",
+                label: "Input tokens",
+                children: formatNumber(usage.inputTokens),
+              },
+              {
+                key: "output",
+                label: "Output tokens",
+                children: formatNumber(usage.outputTokens),
+              },
+              ...(usage.cachedInputTokens != null
+                ? [
+                    {
+                      key: "cached",
+                      label: "Cached input tokens",
+                      children: formatNumber(usage.cachedInputTokens),
+                    },
+                  ]
+                : []),
+              ...(hasOutputBreakdown
+                ? [
+                    {
+                      key: "text",
+                      label: "Output text tokens",
+                      children: formatNumber(usage.textOutputTokens ?? null),
+                    },
+                    {
+                      key: "reasoning",
+                      label: "Reasoning tokens",
+                      children: formatNumber(usage.reasoningTokens ?? null),
+                    },
+                  ]
+                : []),
+            ]}
+          />
+          <Typography.Text type="secondary">
+            Total = input + output. Cached tokens are part of input; text and
+            reasoning are part of output.
+          </Typography.Text>
+        </Flex>
+      </HelpPopover>
+    </Space>
+  );
+}
+
+function CostEstimate({ usage, label }: { usage: Usage; label: string }) {
+  return (
+    <Space size={0}>
+      <Typography.Text
+        className={styles.numeric}
+        style={{ whiteSpace: "nowrap" }}
+      >
+        {usage.estimatedCost === null
+          ? "Unavailable"
+          : `$${usage.estimatedCost.toFixed(5)}`}
+      </Typography.Text>
+      <HelpPopover label={label} title="Estimated cost (USD)">
+        <Flex vertical gap="small">
+          {usage.costSource && (
+            <Typography.Text>
+              {usage.costSource === "catalog"
+                ? "Catalog rates"
+                : usage.costSource === "configured"
+                  ? "Configured rates"
+                  : "Provider reported"}
+            </Typography.Text>
+          )}
+          <Typography.Text>
+            {usage.costNote ||
+              (usage.estimatedCost === null
+                ? "No estimate was recorded. Missing costs are not zero."
+                : "Based on recorded usage and available pricing.")}
+          </Typography.Text>
+        </Flex>
+      </HelpPopover>
+    </Space>
+  );
+}
 
 function ExecutionDetails({ execution }: { execution: AnalysisExecution }) {
   const { token } = theme.useToken();
@@ -37,7 +135,18 @@ function ExecutionDetails({ execution }: { execution: AnalysisExecution }) {
       }}
     >
       {execution.error && (
-        <Alert type="warning" showIcon title={execution.error} />
+        <Alert
+          type="warning"
+          showIcon
+          title={
+            <Space size="small">
+              Execution has notices
+              <HelpPopover label="Execution notices">
+                {execution.error}
+              </HelpPopover>
+            </Space>
+          }
+        />
       )}
       <Descriptions
         size="small"
@@ -74,55 +183,27 @@ function ExecutionDetails({ execution }: { execution: AnalysisExecution }) {
             children: formatDuration(execution.analysisDurationMs),
           },
           {
-            key: "input",
-            label: "Input tokens",
-            children: formatNumber(execution.usage.inputTokens),
+            key: "tokens",
+            label: "Tokens",
+            children: (
+              <TokenUsage
+                usage={execution.usage}
+                label="Execution token breakdown"
+              />
+            ),
           },
-          {
-            key: "output",
-            label: "Output tokens",
-            children: formatNumber(execution.usage.outputTokens),
-          },
-          ...(execution.usage.textOutputTokens != null ||
-          execution.usage.reasoningTokens != null
-            ? [
-                {
-                  key: "outputText",
-                  label: "Output text tokens",
-                  children: formatNumber(
-                    execution.usage.textOutputTokens ?? null,
-                  ),
-                },
-                {
-                  key: "reasoning",
-                  label: "Reasoning tokens",
-                  children: formatNumber(
-                    execution.usage.reasoningTokens ?? null,
-                  ),
-                },
-              ]
-            : []),
           {
             key: "cost",
             label: "Estimated analysis cost",
-            children:
-              execution.usage.estimatedCost === null
-                ? "Unavailable"
-                : `$${execution.usage.estimatedCost.toFixed(5)}`,
+            children: (
+              <CostEstimate
+                usage={execution.usage}
+                label="Execution cost details"
+              />
+            ),
           },
         ]}
       />
-      {(execution.usage.textOutputTokens != null ||
-        execution.usage.reasoningTokens != null) && (
-        <Typography.Text type="secondary">
-          Output text and reasoning tokens are included in the output total.
-        </Typography.Text>
-      )}
-      {execution.usage.costNote && (
-        <Typography.Text type="secondary">
-          {execution.usage.costNote}
-        </Typography.Text>
-      )}
       <AnalysisCostBreakdown execution={execution} />
       <Typography.Text strong>Analysis steps</Typography.Text>
       {execution.events.length ? (
@@ -145,11 +226,21 @@ function ExecutionDetails({ execution }: { execution: AnalysisExecution }) {
               key: "stage",
               render: (_, event) => (
                 <Space orientation="vertical" size={0}>
-                  <Typography.Text>
-                    {event.stage === "claim-extraction"
-                      ? "Claim extraction"
-                      : "Factuality and evidence review"}
-                  </Typography.Text>
+                  <Space size={0}>
+                    <Typography.Text>
+                      {event.stage === "claim-extraction"
+                        ? "Claim extraction"
+                        : "Factuality and evidence review"}
+                    </Typography.Text>
+                    {event.responseId && (
+                      <HelpPopover
+                        label="Request details"
+                        title="Source response"
+                      >
+                        {event.responseId}
+                      </HelpPopover>
+                    )}
+                  </Space>
                   {event.stage === "evidence-review" &&
                     event.batchIndex !== undefined &&
                     event.batchCount !== undefined && (
@@ -160,11 +251,6 @@ function ExecutionDetails({ execution }: { execution: AnalysisExecution }) {
                       </Typography.Text>
                     )}
                   {event.provider && <ProviderTag provider={event.provider} />}
-                  {event.responseId && (
-                    <Typography.Text type="secondary">
-                      Response: {event.responseId}
-                    </Typography.Text>
-                  )}
                 </Space>
               ),
             },
@@ -183,83 +269,36 @@ function ExecutionDetails({ execution }: { execution: AnalysisExecution }) {
               title: "Tokens",
               key: "tokens",
               render: (_, event) => (
-                <Space orientation="vertical" size={0}>
-                  <Typography.Text>
-                    {formatNumber(event.usage.totalTokens)}
-                  </Typography.Text>
-                  <Typography.Text type="secondary">
-                    Input tokens: {formatNumber(event.usage.inputTokens)}
-                  </Typography.Text>
-                  <Typography.Text type="secondary">
-                    Output tokens: {formatNumber(event.usage.outputTokens)}
-                  </Typography.Text>
-                  {event.usage.cachedInputTokens != null && (
-                    <Typography.Text type="secondary">
-                      Cached input tokens:{" "}
-                      {formatNumber(event.usage.cachedInputTokens)} (included in
-                      input)
-                    </Typography.Text>
-                  )}
-                  {(event.usage.textOutputTokens != null ||
-                    event.usage.reasoningTokens != null) && (
-                    <>
-                      <Typography.Text type="secondary">
-                        Output text tokens:{" "}
-                        {formatNumber(event.usage.textOutputTokens ?? null)}
-                      </Typography.Text>
-                      <Typography.Text type="secondary">
-                        Reasoning tokens:{" "}
-                        {formatNumber(event.usage.reasoningTokens ?? null)}
-                      </Typography.Text>
-                      <Typography.Text type="secondary">
-                        Included in output tokens.
-                      </Typography.Text>
-                    </>
-                  )}
-                </Space>
+                <TokenUsage
+                  usage={event.usage}
+                  label="Request token breakdown"
+                />
               ),
             },
             {
-              title: "Estimated cost (USD)",
+              title: "Est. cost (USD)",
               key: "cost",
               render: (_, event) => (
-                <Space orientation="vertical" size={0}>
-                  <Typography.Text className={styles.numeric}>
-                    {event.usage.estimatedCost === null
-                      ? "Unavailable"
-                      : `$${event.usage.estimatedCost.toFixed(5)}`}
-                  </Typography.Text>
-                  {event.usage.costSource && (
-                    <Typography.Text type="secondary">
-                      {event.usage.costSource === "catalog"
-                        ? "Catalog rates"
-                        : event.usage.costSource === "configured"
-                          ? "Configured rates"
-                          : "Provider reported"}
-                    </Typography.Text>
-                  )}
-                  {event.usage.costNote && (
-                    <Typography.Text type="secondary">
-                      {event.usage.costNote}
-                    </Typography.Text>
-                  )}
-                </Space>
+                <CostEstimate
+                  usage={event.usage}
+                  label="Request cost details"
+                />
               ),
             },
             {
               title: "Result",
               key: "status",
               render: (_, event) => (
-                <Space orientation="vertical" size={0}>
+                <Space size={0}>
                   <Tag
                     color={event.status === "succeeded" ? "success" : "error"}
                   >
                     {event.status}
                   </Tag>
                   {event.error && (
-                    <Typography.Text type="danger">
+                    <HelpPopover label="Request error" title="Request failed">
                       {event.error}
-                    </Typography.Text>
+                    </HelpPopover>
                   )}
                 </Space>
               ),
@@ -315,9 +354,7 @@ export function AnalysisExecutions({
       title: "Website data",
       key: "links",
       render: (_, execution) =>
-        execution.includeInternalLinks
-          ? "Direct pages + one level of links"
-          : "Direct pages only",
+        execution.includeInternalLinks ? "Direct + one level" : "Direct only",
     },
     {
       title: "Status",
@@ -332,15 +369,16 @@ export function AnalysisExecutions({
     {
       title: "Analysis tokens",
       key: "tokens",
-      render: (_, execution) => formatNumber(execution.usage.totalTokens),
+      render: (_, execution) => (
+        <TokenUsage usage={execution.usage} label="Analysis token breakdown" />
+      ),
     },
     {
-      title: "Estimated cost (USD)",
+      title: "Est. cost (USD)",
       key: "cost",
-      render: (_, execution) =>
-        execution.usage.estimatedCost === null
-          ? "Unavailable"
-          : `$${execution.usage.estimatedCost.toFixed(5)}`,
+      render: (_, execution) => (
+        <CostEstimate usage={execution.usage} label="Analysis cost details" />
+      ),
     },
     {
       title: "Pages",
@@ -373,11 +411,6 @@ export function AnalysisExecutions({
       gap={token.margin}
       style={{ containerType: "inline-size", minWidth: 0 }}
     >
-      <Typography.Text type="secondary">
-        Compare analyses of the same saved provider answers. Website pages are
-        fetched again for each execution. Analysis time includes website
-        fetching and claim analysis; provider response generation is excluded.
-      </Typography.Text>
       <Flex align="center" wrap gap={token.margin}>
         <Checkbox
           checked={includeInternalLinks}
@@ -386,6 +419,10 @@ export function AnalysisExecutions({
         >
           Include one level of internal links
         </Checkbox>
+        <HelpPopover label="About website data" title="Website data">
+          Fetches the brand website and one level of internal links, up to 20
+          pages. Links on those additional pages are not followed.
+        </HelpPopover>
         <Button
           aria-label="Analyse saved responses"
           onClick={() => void onAnalyse(includeInternalLinks)}
@@ -394,17 +431,20 @@ export function AnalysisExecutions({
         >
           Analyse saved responses
         </Button>
+        <HelpPopover
+          label="About analysis executions"
+          title="Analysis executions"
+        >
+          Reuses saved answers and fetches fresh website pages. Each analysis
+          makes new billable AI requests. Time includes fetching and analysis,
+          but excludes generating the original answers.
+        </HelpPopover>
       </Flex>
-      <Typography.Text type="secondary">
-        Only links on the brand website origin are fetched, up to 20 pages per
-        analysis. Links found on those additional pages are not followed.
-        Starting another analysis makes new analysis-model requests.
-      </Typography.Text>
       {active && (
         <Alert
           showIcon
           type="info"
-          title="Analysis is in progress. Its execution record updates automatically."
+          title="Analysis in progress · updates automatically"
         />
       )}
       {executions.length ? (
@@ -423,7 +463,7 @@ export function AnalysisExecutions({
           }}
         />
       ) : (
-        <Empty description="No analysis executions have been recorded yet." />
+        <Empty description="No analysis executions yet." />
       )}
     </Flex>
   );

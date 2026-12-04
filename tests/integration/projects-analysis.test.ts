@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { getPrisma } from "../../src/lib/prisma";
+import { PATCH as patchClaim } from "../../src/app/api/claims/[id]/route";
+import {
+  getClaimScore,
+  getProviderScores,
+} from "../../src/features/visibility/scoring";
 import {
   archiveProject,
   createProject,
@@ -21,6 +26,7 @@ import {
 } from "../../src/features/visibility/analysis-execution";
 import type {
   Analysis,
+  Claim,
   PageSnapshot,
   ProviderResponse,
 } from "../../src/features/visibility/types";
@@ -186,10 +192,46 @@ test("projects isolate runs, archival preserves history, and analysis executions
     assert.notEqual(initial?.analysisExecutions?.[0].durationMs, null);
     assert.equal(initial?.selectedExecutionId, firstId);
     const originalClaim = initial!.analysis!.claims[0].id;
-    await db.visibilityClaim.update({
-      where: { id: originalClaim },
-      data: { override: "inaccurate" },
-    });
+    const reviewClaim = async (id: string, override: Claim["override"]) => {
+      const result = await patchClaim(
+        new Request(`http://localhost/api/claims/${id}`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "http://localhost",
+          },
+          body: JSON.stringify({ override }),
+        }),
+        { params: Promise.resolve({ id }) },
+      );
+      assert.equal(result.status, 200);
+      assert.deepEqual(await result.json(), { ok: true });
+    };
+    const assertReview = async (
+      executionId: string | undefined,
+      override: Claim["override"],
+      expectedScore: number,
+    ) => {
+      // Reload through the repository, as a refresh or history selection does.
+      const detail = await getRun(run.id, executionId);
+      const claim = detail!.analysis!.claims[0];
+      assert.equal(claim.override, override);
+      assert.equal(getClaimScore(claim), expectedScore);
+      assert.equal(
+        getProviderScores(detail!.analysis!.claims, detail!.responses)[0].score,
+        expectedScore,
+      );
+      // A manual score review must not rewrite the model's evidence verdicts.
+      assert.equal(claim.verdict, "Supports");
+      assert.equal(claim.evidence[0].verdict, "Supports");
+    };
+    await reviewClaim(originalClaim, "inaccurate");
+    await assertReview(undefined, "inaccurate", 0);
+    await reviewClaim(originalClaim, "accurate");
+    await assertReview(undefined, "accurate", 100);
+    await reviewClaim(originalClaim, null);
+    await assertReview(undefined, null, 100);
+    await reviewClaim(originalClaim, "inaccurate");
     const second = await queueAnalysis(
       run.id,
       !first.value.includeInternalLinks,
@@ -207,6 +249,15 @@ test("projects isolate runs, archival preserves history, and analysis executions
     assert.equal(historical?.analysis?.claims[0].id, originalClaim);
     assert.equal(historical?.snapshots[0].text, snapshot.text);
     assert.equal(historical?.analysisExecutions?.length, 2);
+    await reviewClaim(originalClaim, "accurate");
+    await assertReview(firstId, "accurate", 100);
+    await assertReview(undefined, null, 100);
+    await reviewClaim(originalClaim, null);
+    await assertReview(firstId, null, 100);
+    await assertReview(undefined, null, 100);
+    await reviewClaim(originalClaim, "inaccurate");
+    await assertReview(firstId, "inaccurate", 0);
+    await assertReview(undefined, null, 100);
     await assert.rejects(
       () => getRun(otherRun.id, firstId),
       /not found for this run/,

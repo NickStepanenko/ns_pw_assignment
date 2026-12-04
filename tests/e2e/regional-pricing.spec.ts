@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import type {
   Claim,
   Project,
@@ -123,6 +123,8 @@ const run: RunDetail = {
 
 async function mockPricing(page: Page, initial: RunDetail = run) {
   const saved = structuredClone(initial);
+  const overrides: Claim["override"][] = [];
+  let overrideError: string | null = null;
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/api/providers")
@@ -150,13 +152,28 @@ async function mockPricing(page: Page, initial: RunDetail = run) {
     if (url.pathname === `/api/runs/${saved.id}`)
       return route.fulfill({ json: saved });
     if (
-      url.pathname.endsWith("/claims/pricing-claim") &&
+      url.pathname.startsWith("/api/claims/") &&
       route.request().method() === "PATCH"
     ) {
       const { override } = route.request().postDataJSON() as {
         override: Claim["override"];
       };
-      saved.analysis!.claims[0].override = override;
+      overrides.push(override);
+      if (overrideError) {
+        const error = overrideError;
+        overrideError = null;
+        return route.fulfill({ status: 500, json: { error } });
+      }
+      const claim = saved.analysis?.claims.find(
+        (claim) =>
+          claim.id === decodeURIComponent(url.pathname.split("/").at(-1)!),
+      );
+      if (!claim)
+        return route.fulfill({
+          status: 404,
+          json: { error: "Claim not found" },
+        });
+      claim.override = override;
       return route.fulfill({ json: { ok: true } });
     }
     return route.fulfill({
@@ -165,15 +182,80 @@ async function mockPricing(page: Page, initial: RunDetail = run) {
     });
   });
   await page.goto("/");
-  await expect(
-    page.getByRole("heading", { name: "Brand claims", exact: true }),
-  ).toBeVisible();
+  if (saved.analysis) {
+    await expect(
+      page.getByRole("heading", { name: "Brand claims", exact: true }),
+    ).toBeVisible();
+  } else {
+    await expect(
+      page.getByText(
+        "No final analysis is available. Provider responses are preserved in the Responses tab.",
+      ),
+    ).toBeVisible();
+  }
+  return {
+    saved,
+    overrides,
+    failNextOverride: (message: string) => {
+      overrideError = message;
+    },
+  };
 }
 
 function providerRow(page: Page) {
   return page
     .getByRole("row")
     .filter({ has: page.getByText("Perplexity", { exact: true }) });
+}
+
+function regionalWarningButton(page: Page, provider = "Perplexity") {
+  return page.getByRole("button", {
+    name: `${provider}: Local price unverified`,
+    exact: true,
+  });
+}
+
+async function warningContent(page: Page, button: Locator) {
+  await expect(button).toHaveAttribute("aria-expanded", "true");
+  const contentId = await button.getAttribute("aria-controls");
+  expect(contentId).toBeTruthy();
+  const content = page.locator(`[id="${contentId}"]`);
+  await expect(content).toBeVisible();
+  await expect(content).toContainText("Factual scores are unchanged.");
+  return content;
+}
+
+async function expectInlineProviderWarning(page: Page) {
+  const provider = await providerRow(page)
+    .getByText("Perplexity", { exact: true })
+    .boundingBox();
+  const button = await regionalWarningButton(page).boundingBox();
+  expect(provider).not.toBeNull();
+  expect(button).not.toBeNull();
+  expect(button!.x).toBeGreaterThanOrEqual(provider!.x + provider!.width);
+  expect(
+    Math.abs(
+      provider!.y + provider!.height / 2 - button!.y - button!.height / 2,
+    ),
+  ).toBeLessThan(2);
+}
+
+async function expectTagFitsText(tag: Locator) {
+  const { actual, intrinsic } = await tag.evaluate((element) => {
+    const text = document.createRange();
+    text.selectNodeContents(element);
+    const style = getComputedStyle(element);
+    return {
+      actual: element.getBoundingClientRect().width,
+      intrinsic:
+        text.getBoundingClientRect().width +
+        parseFloat(style.paddingLeft) +
+        parseFloat(style.paddingRight) +
+        parseFloat(style.borderLeftWidth) +
+        parseFloat(style.borderRightWidth),
+    };
+  });
+  expect(Math.abs(actual - intrinsic)).toBeLessThan(2);
 }
 
 function localPricingNotice(page: Page) {
@@ -210,7 +292,7 @@ test("unverified local prices keep factual scores and a single compact notice on
   await page.setViewportSize({ width: 1440, height: 1100 });
   await mockPricing(page);
   await expect(
-    page.getByRole("columnheader", { name: "Evidence score", exact: true }),
+    page.getByRole("columnheader", { name: "Final score", exact: true }),
   ).toBeVisible();
   await expect(
     page
@@ -221,17 +303,43 @@ test("unverified local prices keep factual scores and a single compact notice on
   const row = providerRow(page);
   await expect(row).toContainText("Confirmed");
   await expect(row).toContainText("Supports");
-  await expect(row).toContainText("Local price unverified");
+  await expect(regionalWarningButton(page)).toBeVisible();
+  await expect(
+    row.getByText("Local price unverified", { exact: true }),
+  ).toHaveCount(0);
+  await expectInlineProviderWarning(page);
+  const warningButton = regionalWarningButton(page);
+  for (const method of ["keyboard", "click", "hover"]) {
+    await page.mouse.move(0, 0);
+    if (method === "keyboard") {
+      await warningButton.focus();
+      await warningButton.press("Enter");
+    } else if (method === "hover") {
+      await warningButton.hover();
+    } else {
+      await warningButton.click();
+    }
+    const content = await warningContent(page, warningButton);
+    await expect(content).toContainText("Netherlands");
+    await expect(content).toContainText("EUR");
+    if (method !== "hover") await warningButton.press("Escape");
+    await page.mouse.move(0, 0);
+    await expect(content).not.toBeVisible();
+    await expect(warningButton).toHaveAttribute("aria-expanded", "false");
+  }
   await expect(
     row.getByRole("cell", { name: "100.0%", exact: true }),
   ).toBeVisible();
   const claim = page.getByRole("button", {
     name: /Northstar Pro costs USD 20 per month/,
   });
-  await expect(claim).toContainText("Evidence: 100%");
+  await expect(claim).toContainText("Score: 100%");
   await expect(
     claim.getByText("Local price unverified", { exact: true }),
   ).toHaveCount(1);
+  await expectTagFitsText(
+    claim.getByText("Local price unverified", { exact: true }),
+  );
   await claim.click();
   await expect(
     page.getByText("Supports · 100%", { exact: true }).first(),
@@ -248,6 +356,10 @@ test("unverified local prices keep factual scores and a single compact notice on
     animations: "disabled",
   });
   await page.setViewportSize({ width: 390, height: 844 });
+  await expectInlineProviderWarning(page);
+  await expectTagFitsText(
+    claim.getByText("Local price unverified", { exact: true }),
+  );
   await expect(localPricingNotice(page)).toBeVisible();
   await expectNoRegionalAlert(page);
   expect(
@@ -267,7 +379,7 @@ test("unverified local prices keep factual scores and a single compact notice on
   await expect(
     row.getByRole("cell", { name: "0.0%", exact: true }),
   ).toBeVisible();
-  await expect(claim).toContainText("Evidence: 0%");
+  await expect(claim).toContainText("Score: 0%");
   await expect(claim).toContainText("Local price unverified");
   await expect(localPricingNotice(page)).toHaveCount(1);
   expect(errors).toEqual([]);
@@ -276,6 +388,7 @@ test("unverified local prices keep factual scores and a single compact notice on
 test("verified Netherlands EUR pricing retains its evidence score and shows capture diagnostics", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 1440, height: 1100 });
   const local = structuredClone(run);
   const quote =
     "In the Netherlands, Northstar Pro costs EUR 20 per month including VAT.";
@@ -312,6 +425,29 @@ test("verified Netherlands EUR pricing retains its evidence score and shows capt
   await expect(
     page.getByText("Regional pricing verified", { exact: true }),
   ).toBeVisible();
+  const regionalTag = page.getByText("Regional pricing verified", {
+    exact: true,
+  });
+  await expectTagFitsText(regionalTag);
+  await expect(regionalWarningButton(page)).toHaveCount(0);
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-regional-tag-desktop.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectTagFitsText(regionalTag);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-regional-tag-mobile.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  await page.setViewportSize({ width: 1440, height: 1100 });
   await page
     .getByRole("tab", { name: "Website evidence (1)", exact: true })
     .click();
@@ -396,7 +532,7 @@ test("saved regional evidence can use a country heading above the price", async 
   ).toHaveCount(0);
 });
 
-test("a pricing request without accepted claims remains unscored and shows a local-price notice", async ({
+test("a pricing request without accepted claims shows zero with no evaluated claims and a local-price notice", async ({
   page,
 }) => {
   const missing = structuredClone(run);
@@ -412,10 +548,13 @@ test("a pricing request without accepted claims remains unscored and shows a loc
   await mockPricing(page, missing);
   await expect(localPricingNotice(page)).toHaveCount(1);
   await expect(providerRow(page)).toContainText("No claims extracted");
-  await expect(providerRow(page)).toContainText("Local price unverified");
+  await expect(regionalWarningButton(page)).toBeVisible();
+  await expect(providerRow(page)).toContainText("No evaluated claims");
   await expect(
-    providerRow(page).getByRole("cell", { name: "Unavailable", exact: true }),
-  ).toHaveCount(2);
+    providerRow(page).getByText("0%", { exact: true }),
+  ).toBeVisible();
+  await expect(providerRow(page)).toContainText("0% of 0");
+  await expect(providerRow(page)).not.toContainText("Unavailable");
   await expectNoRegionalAlert(page);
   await expect(
     page
@@ -424,7 +563,7 @@ test("a pricing request without accepted claims remains unscored and shows a loc
   ).toBeVisible();
 });
 
-test("regional badges remain provider-specific without changing shared-claim factual scores", async ({
+test("regional warnings remain provider-specific without changing shared-claim factual scores", async ({
   page,
 }) => {
   const mixed = structuredClone(run);
@@ -480,13 +619,13 @@ test("regional badges remain provider-specific without changing shared-claim fac
     claimCount: 1,
   });
   await mockPricing(page, mixed);
-  await expect(providerRow(page)).toContainText("Local price unverified");
+  await expect(regionalWarningButton(page)).toBeVisible();
   await expect(providerRow(page)).toContainText("100.0%");
   const localRow = page
     .getByRole("row")
     .filter({ has: page.getByText("ChatGPT", { exact: true }) });
   await expect(localRow).toContainText("100.0%");
-  await expect(localRow).not.toContainText("Local price unverified");
+  await expect(regionalWarningButton(page, "ChatGPT")).toHaveCount(0);
   await expect(localPricingNotice(page)).toHaveCount(1);
   await expectNoRegionalAlert(page);
 });
@@ -532,11 +671,12 @@ test("one provider's verified prices do not hide another provider's missing pric
   const missingRow = page
     .getByRole("row")
     .filter({ has: page.getByText("ChatGPT", { exact: true }) });
-  await expect(missingRow).toContainText("Local price unverified");
+  await expect(regionalWarningButton(page, "ChatGPT")).toBeVisible();
   await expect(missingRow).toContainText("No claims extracted");
-  await expect(
-    missingRow.getByRole("cell", { name: "Unavailable", exact: true }),
-  ).toHaveCount(2);
+  await expect(missingRow).toContainText("No evaluated claims");
+  await expect(missingRow.getByText("0%", { exact: true })).toBeVisible();
+  await expect(missingRow).toContainText("0% of 0");
+  await expect(missingRow).not.toContainText("Unavailable");
   await expect(localPricingNotice(page)).toHaveCount(1);
   await openNotices(page);
   await expect(noticesPanel(page)).toContainText(/1 pricing claim.*verified/);
@@ -585,7 +725,7 @@ test("legacy source assessments retain factual scores without borrowing merged r
     },
   ];
   await mockPricing(page, legacySource);
-  await expect(providerRow(page)).toContainText("Local price unverified");
+  await expect(regionalWarningButton(page)).toBeVisible();
   await expect(providerRow(page)).toContainText("100.0%");
   await page
     .getByRole("button", { name: /Northstar Pro is a paid subscription/ })
@@ -629,16 +769,17 @@ test("supported accepted claims remain visible when an evidence-review timeout l
   const row = providerRow(page);
   await expect(row).toContainText("Coverage incomplete");
   await expect(row).not.toContainText("Extraction incomplete");
-  await expect(
-    row.getByRole("cell", { name: "Unavailable", exact: true }),
-  ).toHaveCount(2);
+  await expect(row.getByText("100.0%", { exact: true })).toBeVisible();
+  await expect(row).toContainText("100.0% of 2");
+  await expect(row.getByText("Partial", { exact: true })).toBeVisible();
+  await expect(row).not.toContainText("Unavailable");
   await expect(localPricingNotice(page)).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: /Northstar Pro costs USD 20 per month/ }),
-  ).toContainText("Evidence: 100%");
+  ).toContainText("Score: 100%");
   await expect(
     page.getByRole("button", { name: /Northstar exports PDF files/ }),
-  ).toContainText("Evidence: 100%");
+  ).toContainText("Score: 100%");
   await openNotices(page);
   await expect(noticesPanel(page)).toContainText(
     "Evidence review batch 1 timed out",
@@ -665,5 +806,349 @@ test("supported accepted claims remain visible when an evidence-review timeout l
     path: "/private/tmp/ns-pw-coverage-incomplete-mobile.png",
     fullPage: true,
     animations: "disabled",
+  });
+});
+
+test("conflicting evidence explains both comparable prices beside the captured quotations", async ({
+  page,
+}) => {
+  const conflicting = structuredClone(run);
+  conflicting.region = null;
+  const claim = conflicting.analysis!.claims[0];
+  const alternativeUrl = "https://northstar.example/subscription-terms";
+  const alternative = "Northstar Pro costs USD 25 per month.";
+  const supportingReason =
+    "The pricing page lists USD 20 per month for Northstar Pro, matching this assertion.";
+  const conflictingReason =
+    "The assertion says USD 20 per month, but the terms page explicitly lists USD 25 per month for the same Northstar Pro plan and billing period.";
+  claim.outcome = "Conflicting";
+  claim.verdict = "Mixed";
+  claim.evidence[0].reason = supportingReason;
+  claim.evidence.push({
+    ...claim.evidence[0],
+    url: alternativeUrl,
+    quote: alternative,
+    verdict: "Contradicts",
+    reason: conflictingReason,
+  });
+  claim.needsUpdateUrls = [alternativeUrl];
+  conflicting.snapshots.push({
+    ...conflicting.snapshots[0],
+    url: alternativeUrl,
+    text: alternative,
+    title: "Northstar subscription terms",
+  });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  await mockPricing(page, conflicting);
+  await expect(providerRow(page)).toContainText("Conflicting");
+  const header = page.getByRole("button", {
+    name: /Northstar Pro costs USD 20 per month/,
+  });
+  await expect(header).toContainText("Score: 30%");
+  await header.click();
+  await expect(page.getByText(supportingReason, { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(conflictingReason, { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText(`“${alternative}”`, { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Contradicts · 60%", { exact: true }),
+  ).toBeVisible();
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-evidence-rationale-desktop.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    page.getByText(conflictingReason, { exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-evidence-rationale-mobile.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  expect(errors).toEqual([]);
+});
+
+test("an unsupported VAT qualifier remains inconclusive beside a confirmed monthly price", async ({
+  page,
+}) => {
+  const separated = structuredClone(run);
+  separated.region = null;
+  const price = separated.analysis!.claims[0];
+  const tax = structuredClone(price);
+  price.evidence[0].reason =
+    "The captured page explicitly lists the same USD 20 monthly price.";
+  tax.id = "vat-claim";
+  tax.text = "Northstar Pro's USD 20 monthly price includes VAT.";
+  tax.mentions[0].quote = tax.text;
+  tax.outcome = "Inconclusive";
+  tax.verdict = "Nothing relevant";
+  tax.evidence[0].verdict = "Nothing relevant";
+  const taxReason =
+    "The page states the monthly amount but does not state whether VAT is included. Missing tax information does not contradict the provider's assertion.";
+  tax.evidence[0].reason = taxReason;
+  separated.analysis!.claims.push(tax);
+  separated.analysis!.responseCoverage![0].claimCount = 2;
+  separated.responses[0].text = `${price.text} ${tax.text}`;
+  await mockPricing(page, separated);
+  await expect(providerRow(page)).toContainText("Inconclusive");
+  await expect(providerRow(page)).not.toContainText("Conflicting");
+  await expect(
+    page.getByRole("button", { name: /Northstar Pro costs USD 20 per month/ }),
+  ).toContainText("Score: 100%");
+  const taxHeader = page.getByRole("button", {
+    name: /Northstar Pro's USD 20 monthly price includes VAT/,
+  });
+  await expect(taxHeader).toContainText("Score: 0%");
+  await taxHeader.click();
+  await expect(page.getByText(taxReason, { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Nothing relevant · 0%", { exact: true }),
+  ).toHaveCount(2);
+  await expect(page.getByText("Conflicting", { exact: true })).toHaveCount(0);
+});
+
+test("manual reviews update partial provider scores, persist after refresh and leave evidence assessments intact", async ({
+  page,
+}) => {
+  const partial = structuredClone(run);
+  partial.status = "partial";
+  partial.region = null;
+  const reviewed = partial.analysis!.claims[0];
+  reviewed.outcome = "Conflicting";
+  reviewed.verdict = "Contradicts";
+  reviewed.evidence[0].verdict = "Contradicts";
+  reviewed.evidence[0].quote = "Northstar Pro costs USD 25 per month.";
+  reviewed.providerAssessments = [
+    {
+      provider: "perplexity",
+      outcome: "Conflicting",
+      verdict: "Contradicts",
+      evidence: reviewed.evidence,
+    },
+  ];
+  const supported = structuredClone(run.analysis!.claims[0]);
+  supported.id = "supported-export-claim";
+  supported.text = "Northstar exports PDF files.";
+  supported.mentions[0].quote = supported.text;
+  supported.evidence[0].quote = supported.text;
+  partial.analysis!.claims.push(supported);
+  partial.responses[0].text += ` ${supported.text}`;
+  partial.snapshots[0].text = `${reviewed.evidence[0].quote} ${supported.text}`;
+  const coverageReason =
+    "Evidence review timed out; additional candidate claims remain unreviewed.";
+  partial.analysis!.error = coverageReason;
+  partial.analysis!.responseCoverage![0] = {
+    responseId: "pricing-response",
+    provider: "perplexity",
+    status: "incomplete",
+    claimCount: 2,
+    reason: coverageReason,
+  };
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const mocked = await mockPricing(page, partial);
+  const row = providerRow(page);
+  const claim = page.getByRole("button", {
+    name: /Northstar Pro costs USD 20 per month/,
+  });
+  const accurate = page.getByRole("checkbox", {
+    name: "Accurate",
+    exact: true,
+  });
+  const inaccurate = page.getByRole("checkbox", {
+    name: "Inaccurate",
+    exact: true,
+  });
+  await expect(
+    page.getByRole("columnheader", { name: "Final score", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("columnheader", { name: "Accurate mentions", exact: true }),
+  ).toBeVisible();
+  await expect(row.getByText("80.0%", { exact: true })).toBeVisible();
+  await expect(row).toContainText("50.0% of 2");
+  await expect(row.getByText("Partial", { exact: true })).toBeVisible();
+  await expect(row).not.toContainText("Unavailable");
+  await claim.click();
+  await expect(claim).toContainText("Score: 60%");
+  await expect(
+    page.getByText("Contradicts · 60%", { exact: true }).first(),
+  ).toBeVisible();
+
+  await accurate.click();
+  await expect(row.getByText("100.0%", { exact: true })).toBeVisible();
+  await expect(claim).toContainText("Score: 100%");
+  await expect(
+    page.getByText("Reviewed: accurate", { exact: true }),
+  ).toBeVisible();
+  await expect(inaccurate).not.toBeChecked();
+  await expect(row).toContainText("100.0% of 2");
+  await expect(
+    page.getByText("Contradicts · 60%", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(row.getByText("Partial", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(row.getByText("100.0%", { exact: true })).toBeVisible();
+  await claim.click();
+  await expect(accurate).toBeChecked();
+  await expect(
+    page.getByText("Reviewed: accurate", { exact: true }),
+  ).toBeVisible();
+
+  await inaccurate.click();
+  await expect(row.getByText("50.0%", { exact: true })).toBeVisible();
+  await expect(claim).toContainText("Score: 0%");
+  await expect(
+    page.getByText("Reviewed: inaccurate", { exact: true }),
+  ).toBeVisible();
+  await expect(accurate).not.toBeChecked();
+  await expect(row).toContainText("50.0% of 2");
+  await expect(
+    page.getByText("Contradicts · 60%", { exact: true }).first(),
+  ).toBeVisible();
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-manual-score-partial-desktop.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  await inaccurate.click();
+  await expect(row.getByText("80.0%", { exact: true })).toBeVisible();
+  await expect(claim).toContainText("Score: 60%");
+  await expect(page.getByText(/^Reviewed:/)).toHaveCount(0);
+  await expect(accurate).not.toBeChecked();
+  await expect(inaccurate).not.toBeChecked();
+  expect(mocked.overrides).toEqual(["accurate", "inaccurate", null]);
+  expect(mocked.saved.analysis!.claims[0].override).toBeNull();
+
+  mocked.failNextOverride("The review could not be saved. Try again.");
+  await accurate.click();
+  await expect(
+    page.getByText("The review could not be saved. Try again."),
+  ).toBeVisible();
+  await expect(row.getByText("80.0%", { exact: true })).toBeVisible();
+  await expect(accurate).not.toBeChecked();
+  await expect(page.getByText(/^Reviewed:/)).toHaveCount(0);
+  expect(mocked.saved.analysis!.claims[0].override).toBeNull();
+  await page.reload();
+  await expect(row.getByText("80.0%", { exact: true })).toBeVisible();
+  await expect(row).toContainText("50.0% of 2");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await claim.click();
+  await expect(accurate).not.toBeChecked();
+  await expect(inaccurate).not.toBeChecked();
+  await row.getByText("80.0%", { exact: true }).scrollIntoViewIfNeeded();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-manual-score-partial-mobile.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  expect(errors).toEqual([]);
+});
+
+test("providers without a final analysis show zero and no evaluated claims while missing usage stays unavailable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const failed = structuredClone(run);
+  failed.status = "failed";
+  failed.analysis = null;
+  failed.responses[0].status = "failed";
+  failed.responses[0].text = "";
+  failed.responses[0].error = "The provider request failed.";
+  failed.responses[0].usage = {
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    estimatedCost: null,
+  };
+  const mocked = await mockPricing(page, failed);
+  const row = providerRow(page);
+  await expect(row).toContainText("Not analysed");
+  await expect(row).toContainText("No evaluated claims");
+  await expect(row.getByText("0%", { exact: true })).toBeVisible();
+  await expect(row).toContainText("0% of 0");
+  await expect(
+    row.getByRole("cell", { name: "Unavailable", exact: true }),
+  ).toHaveCount(2);
+  await expect(
+    page.getByText(
+      "No final analysis is available. Provider responses are preserved in the Responses tab.",
+    ),
+  ).toBeVisible();
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-no-evaluated-claims-desktop.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await row
+    .getByText("No evaluated claims", { exact: true })
+    .scrollIntoViewIfNeeded();
+  await expect(row.getByText("0%", { exact: true })).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: "/private/tmp/ns-pw-no-evaluated-claims-mobile.png",
+    fullPage: true,
+    animations: "disabled",
+  });
+  expect(mocked.overrides).toEqual([]);
+});
+
+test.describe("touch-friendly provider pricing warning", () => {
+  test.use({ hasTouch: true });
+
+  test("the inline warning opens on tap and fits the mobile viewport", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mocked = await mockPricing(page);
+    await expectInlineProviderWarning(page);
+    const button = regionalWarningButton(page);
+    await button.tap();
+    const content = await warningContent(page, button);
+    await expect(content).toContainText("Netherlands");
+    await expect(content).toContainText("EUR");
+    const bounds = await content.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+    await page.screenshot({
+      path: "/private/tmp/ns-pw-provider-pricing-popup-mobile.png",
+      animations: "disabled",
+    });
+    await button.tap();
+    await expect(content).not.toBeVisible();
+    await expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+    expect(mocked.overrides).toEqual([]);
   });
 });

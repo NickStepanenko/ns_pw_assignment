@@ -77,6 +77,12 @@ type Fixture = {
   pageText?: string;
   priceQuote?: string;
   pageLanguage?: string;
+  evidenceVerdict?: string;
+  evidenceReason?: string | null;
+  shortenedIdLocation?: "claim-check" | "claim" | "recommendation";
+  unsupportedAspects?: string[] | null;
+  facts?: string[];
+  duplicateClaimEntry?: boolean;
 };
 
 async function analyseThroughAdapter(fixture: Fixture, errorCode?: string) {
@@ -139,14 +145,112 @@ async function analyseThroughAdapter(fixture: Fixture, errorCode?: string) {
         assert.match(schema, /"excerptId"/);
         assert.doesNotMatch(schema, /"quote"/);
         const claims = request.text.format.schema as {
-          properties: {
-            claims: { items: { properties: Record<string, unknown> } };
-          };
+          properties: Record<
+            string,
+            {
+              minItems?: number;
+              maxItems?: number;
+              maxLength?: number;
+              items: { properties: Record<string, unknown> };
+            }
+          >;
         };
+        const batchSize = prompt.suppliedData!.claims.length;
+        assert.equal(claims.properties.summary.maxLength, 1500);
+        assert.equal(claims.properties.claimChecks.minItems, batchSize);
+        assert.equal(claims.properties.claimChecks.maxItems, batchSize);
+        assert.equal(claims.properties.claims.maxItems, batchSize);
+        assert.equal(claims.properties.recommendations.maxItems, 3);
         assert.ok(claims.properties.claims.items.properties.sourceClaimId);
         assert.equal(
           claims.properties.claims.items.properties.sourceClaimIds,
           undefined,
+        );
+        const recommendationIds = claims.properties.recommendations.items
+          .properties.sourceClaimIds as { items: unknown; maxItems: number };
+        assert.equal(recommendationIds.maxItems, Math.min(10, batchSize));
+        const recommendationProperties =
+          claims.properties.recommendations.items.properties;
+        assert.equal(
+          (recommendationProperties.title as { maxLength: number }).maxLength,
+          160,
+        );
+        assert.equal(
+          (recommendationProperties.description as { maxLength: number })
+            .maxLength,
+          800,
+        );
+        assert.equal(
+          (recommendationProperties.evidenceUrls as { maxItems: number })
+            .maxItems,
+          6,
+        );
+        assert.equal(
+          (
+            claims.properties.claimChecks.items.properties.reason as {
+              maxLength: number;
+            }
+          ).maxLength,
+          400,
+        );
+        for (const reference of [
+          claims.properties.claimChecks.items.properties.sourceClaimId,
+          claims.properties.claims.items.properties.sourceClaimId,
+          recommendationIds.items,
+        ]) {
+          const schema = reference as { enum?: string[]; const?: string };
+          assert.deepEqual(
+            schema.enum ?? [schema.const],
+            prompt.suppliedData!.claims.map((claim) => claim.id),
+            "Every review identity field must allow exactly this batch's complete claim IDs.",
+          );
+        }
+        const evidence = claims.properties.claims.items.properties.evidence as {
+          maxItems: number;
+          items: {
+            required: string[];
+            properties: {
+              verdict: { enum: string[] };
+              reason: { type: string; minLength: number; maxLength: number };
+            };
+          };
+        };
+        assert.deepEqual(evidence.items.properties.verdict.enum, [
+          "Supports",
+          "Contradicts",
+          "Nothing relevant",
+        ]);
+        assert.ok(evidence.items.required.includes("reason"));
+        assert.equal(evidence.items.properties.reason.type, "string");
+        assert.equal(evidence.items.properties.reason.minLength, 1);
+        assert.equal(evidence.items.properties.reason.maxLength, 400);
+        assert.equal(evidence.maxItems, 6);
+        const unsupportedAspects = claims.properties.claims.items.properties
+          .unsupportedAspects as {
+          type: string;
+          maxItems: number;
+          items: { type: string; maxLength: number };
+        };
+        assert.equal(unsupportedAspects.type, "array");
+        assert.equal(unsupportedAspects.maxItems, 5);
+        assert.equal(unsupportedAspects.items.type, "string");
+        assert.equal(unsupportedAspects.items.maxLength, 300);
+        const regionalPricing = claims.properties.claims.items.properties
+          .regionalPricing as {
+          properties: {
+            reason: { maxLength: number };
+            evidence: { maxItems: number };
+          };
+        };
+        assert.equal(regionalPricing.properties.reason.maxLength, 400);
+        assert.equal(regionalPricing.properties.evidence.maxItems, 6);
+        assert.equal(
+          (
+            claims.properties.claims.items.properties.needsUpdateUrls as {
+              maxItems: number;
+            }
+          ).maxItems,
+          6,
         );
       }
       if (!prompt.response && errorCode)
@@ -162,37 +266,69 @@ async function analyseThroughAdapter(fixture: Fixture, errorCode?: string) {
           },
           { status: 400 },
         );
-      const output = prompt.response
+      const extractionResponse = prompt.response;
+      const output = extractionResponse
         ? {
-            claims: [
-              {
-                subject: "Acme",
-                factuality: "factual",
-                verificationCriterion:
-                  "Check whether the captured brand evidence establishes this offer.",
-                text: fixture.text,
-                excerptId: prompt.response.excerpts.find((item) =>
-                  item.text.includes(fixture.text),
-                )!.id,
-                citedUrl: brandUrl,
-              },
-            ],
+            claims: (fixture.facts ?? [fixture.text]).map((fact) => ({
+              subject: "Acme",
+              factuality: "factual",
+              verificationCriterion:
+                "Check whether the captured brand evidence establishes this offer.",
+              text: fact,
+              excerptId: extractionResponse.excerpts.find((item) =>
+                item.text.includes(fact),
+              )!.id,
+              citedUrl: brandUrl,
+            })),
           }
         : {
             summary: "The captured brand page supports the quoted assertion.",
-            recommendations: [],
+            recommendations:
+              fixture.shortenedIdLocation === "recommendation"
+                ? [
+                    {
+                      priority: "low",
+                      title: "Review the captured assertion",
+                      description: "Verify the supplied evidence.",
+                      evidenceUrls: [brandUrl],
+                      kind: "evidence-verification",
+                      sourceClaimIds: [
+                        prompt.suppliedData!.claims[0].id.slice(0, 8),
+                      ],
+                    },
+                  ]
+                : [],
             claimChecks: prompt.suppliedData!.claims.map((claim) => ({
-              sourceClaimId: claim.id,
+              sourceClaimId:
+                fixture.shortenedIdLocation === "claim-check"
+                  ? claim.id.slice(0, 8)
+                  : claim.id,
               targetScope: "target-brand",
               eligibility: "factual",
               reason: "The quotation asserts an objectively checkable offer.",
             })),
-            claims: prompt.suppliedData!.claims.map((claim) => ({
-              sourceClaimId: claim.id,
+            claims: (fixture.duplicateClaimEntry
+              ? [...prompt.suppliedData!.claims, prompt.suppliedData!.claims[0]]
+              : prompt.suppliedData!.claims
+            ).map((claim) => ({
+              sourceClaimId:
+                fixture.shortenedIdLocation === "claim"
+                  ? claim.id.slice(0, 8)
+                  : claim.id,
+              ...(fixture.unsupportedAspects === null
+                ? {}
+                : { unsupportedAspects: fixture.unsupportedAspects ?? [] }),
               evidence: [
                 {
                   excerptId: excerpt!.id,
-                  verdict: "Supports",
+                  verdict: fixture.evidenceVerdict ?? "Supports",
+                  ...(fixture.evidenceReason === null
+                    ? {}
+                    : {
+                        reason:
+                          fixture.evidenceReason ??
+                          "The selected captured passage explicitly states the same offer as the provider assertion.",
+                      }),
                 },
               ],
               needsUpdateUrls: [],
@@ -355,3 +491,120 @@ for (const code of ["invalid_json_schema", "unsupported_parameter"])
       /private-provider-body|sk-fixture-secret|supplied-content/,
     );
   });
+
+for (const malformed of [
+  { name: "a missing evidence rationale", evidenceReason: null },
+  {
+    name: "an unexplained single-excerpt Mixed verdict",
+    evidenceVerdict: "Mixed",
+  },
+])
+  test(`the strict review adapter rejects ${malformed.name}`, async () => {
+    const { analysis, steps } = await analyseThroughAdapter({
+      text: "Acme sells bicycles.",
+      regionalStatus: "not-applicable",
+      ...malformed,
+    });
+    assert.deepEqual(
+      steps.map((step) => [step.stage, step.status]),
+      [
+        ["claim-extraction", "succeeded"],
+        ["evidence-review", "failed"],
+      ],
+    );
+    assert.deepEqual(analysis.claims, []);
+    assert.equal(analysis.responseCoverage?.[0].status, "incomplete");
+    assert.ok(analysis.error);
+  });
+
+test("the strict review adapter persists its evidence rationale for the claim and provider", async () => {
+  const reason =
+    "The captured product page explicitly says Acme sells bicycles, matching the provider's assertion.";
+  const { analysis } = await analyseThroughAdapter({
+    text: "Acme sells bicycles.",
+    regionalStatus: "not-applicable",
+    evidenceReason: reason,
+  });
+  assert.equal(analysis.claims[0].evidence[0].reason, reason);
+  assert.equal(
+    analysis.claims[0].providerAssessments?.[0].evidence[0].reason,
+    reason,
+  );
+});
+
+for (const shortenedIdLocation of [
+  "claim-check",
+  "claim",
+  "recommendation",
+] as const)
+  test(`the review schema rejects an eight-character UUID prefix in ${shortenedIdLocation} references`, async () => {
+    const { analysis, steps } = await analyseThroughAdapter({
+      text: "Acme sells bicycles.",
+      regionalStatus: "not-applicable",
+      shortenedIdLocation,
+    });
+    assert.deepEqual(
+      steps.map((step) => [step.stage, step.status]),
+      [
+        ["claim-extraction", "succeeded"],
+        ["evidence-review", "failed"],
+      ],
+    );
+    assert.deepEqual(analysis.claims, []);
+    assert.deepEqual(analysis.recommendations, []);
+    assert.equal(analysis.summary, "");
+    assert.equal(analysis.responseCoverage?.[0].status, "incomplete");
+  });
+
+test("the strict review adapter requires an explicit unsupported-aspects decision", async () => {
+  const { analysis, steps } = await analyseThroughAdapter({
+    text: "Acme sells bicycles.",
+    regionalStatus: "not-applicable",
+    unsupportedAspects: null,
+  });
+  assert.deepEqual(
+    steps.map((step) => [step.stage, step.status]),
+    [
+      ["claim-extraction", "succeeded"],
+      ["evidence-review", "failed"],
+    ],
+  );
+  assert.deepEqual(analysis.claims, []);
+  assert.equal(analysis.responseCoverage?.[0].status, "incomplete");
+});
+
+for (const count of [5, 11])
+  test(`review request bounds match each actual batch for ${count} candidates`, async () => {
+    const facts = Array.from(
+      { length: count },
+      (_, index) => `Acme product ${index} costs EUR 20 per month.`,
+    );
+    const { analysis, requests, steps } = await analyseThroughAdapter({
+      text: facts.join("\n"),
+      facts,
+      priceQuote: facts[0],
+      regionalStatus: "not-applicable",
+    });
+    assert.equal(requests.length, 1 + Math.ceil(count / 10));
+    assert.equal(analysis.claims.length, count);
+    assert.equal(analysis.error, null);
+    assert.deepEqual(
+      steps
+        .filter((step) => step.stage === "evidence-review")
+        .map((step) => step.claimCount)
+        .sort((a, b) => a! - b!),
+      count === 5 ? [5] : [1, 10],
+    );
+    assert.ok(steps.every((step) => step.status === "succeeded"));
+  });
+
+test("review rejects more claim decisions than the batch contains", async () => {
+  const { analysis, steps } = await analyseThroughAdapter({
+    text: "Acme sells bicycles.",
+    regionalStatus: "not-applicable",
+    duplicateClaimEntry: true,
+  });
+  assert.deepEqual(analysis.claims, []);
+  assert.equal(analysis.responseCoverage?.[0].status, "incomplete");
+  assert.equal(steps[1].status, "failed");
+});

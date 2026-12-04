@@ -28,16 +28,42 @@ export async function processNextRun(): Promise<boolean> {
         "Worker was interrupted. Saved responses remain available; submit a new run to retry.",
     },
   });
-  const run = await db.visibilityRun.findFirst({
+  const candidate = await db.visibilityRun.findFirst({
     where: { status: "queued" },
     orderBy: { createdAt: "asc" },
+    select: { id: true, projectId: true },
   });
-  if (!run) return processNextAnalysis();
-  const claimed = await db.visibilityRun.updateMany({
-    where: { id: run.id, status: "queued" },
-    data: { status: "running" },
+  if (!candidate) return processNextAnalysis();
+  const run = await db.$transaction(async (tx) => {
+    // Serialize the claim with archival and scheduling, then re-read the run:
+    // a candidate selected before archival must not start paid requests later.
+    await tx.$queryRaw`SELECT "id" FROM "VisibilityProject" WHERE "id" = ${candidate.projectId} FOR UPDATE`;
+    const current = await tx.visibilityRun.findUnique({
+      where: { id: candidate.id },
+      include: { project: { select: { archivedAt: true } } },
+    });
+    if (!current || current.status !== "queued") return null;
+    if (
+      current.project.archivedAt &&
+      (current.scheduledFor || current.scheduleId)
+    ) {
+      await tx.visibilityRun.update({
+        where: { id: current.id },
+        data: {
+          status: "failed",
+          error:
+            "Scheduled run skipped because the project was archived before execution started.",
+        },
+      });
+      return null;
+    }
+    const claimed = await tx.visibilityRun.updateMany({
+      where: { id: current.id, status: "queued" },
+      data: { status: "running" },
+    });
+    return claimed.count ? current : null;
   });
-  if (!claimed.count) return true;
+  if (!run) return true;
   const heartbeat = setInterval(() => {
     void db.visibilityRun
       .updateMany({

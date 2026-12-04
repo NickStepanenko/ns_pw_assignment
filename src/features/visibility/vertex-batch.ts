@@ -35,6 +35,7 @@ const geminiSchema = z.object({
   candidates: z
     .array(
       z.object({
+        finishReason: z.string().optional(),
         content: z.object({ parts: z.array(textPart) }).optional(),
         groundingMetadata: z
           .object({
@@ -63,6 +64,38 @@ const geminiSchema = z.object({
     })
     .optional(),
 });
+
+function finishReason(candidates: z.infer<typeof geminiSchema>["candidates"]): {
+  unified: "stop" | "length" | "content-filter" | "error" | "other";
+  raw: string | undefined;
+} {
+  // Every included candidate must have completed. A missing finish marker is
+  // not proof of success, even when the batch row contains readable text.
+  const raw =
+    candidates.length &&
+    candidates.every((item) => item.finishReason === "STOP")
+      ? "STOP"
+      : candidates.find((item) => item.finishReason !== "STOP")?.finishReason;
+  switch (raw) {
+    case "STOP":
+      return { unified: "stop", raw };
+    case "MAX_TOKENS":
+    case "CONTINUATION":
+      return { unified: "length", raw };
+    case "IMAGE_SAFETY":
+    case "RECITATION":
+    case "SAFETY":
+    case "BLOCKLIST":
+    case "PROHIBITED_CONTENT":
+    case "SPII":
+      return { unified: "content-filter", raw };
+    case "MALFORMED_FUNCTION_CALL":
+      return { unified: "error", raw };
+    default:
+      return { unified: "other", raw };
+  }
+}
+
 // A supplied bucket is required. This adapter never creates cloud infrastructure.
 export function createVertexBatchProvider(
   config: Configuration,
@@ -375,7 +408,7 @@ export function createVertexBatchProvider(
                         ...(source.title ? { title: source.title } : {}),
                       })),
                     ],
-                    finishReason: { unified: "stop", raw: "stop" },
+                    finishReason: finishReason(gemini.candidates),
                     warnings: [],
                     usage: {
                       inputTokens: {

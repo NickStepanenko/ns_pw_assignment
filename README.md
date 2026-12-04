@@ -3,7 +3,7 @@
 A single-page Next.js application that runs independent brand research prompts across
 ChatGPT, Claude, Gemini and Perplexity, captures cited pages on the brand website,
 and analyses factual claims against verbatim brand-page evidence. Projects own the
-brand name, website, description, prompt defaults and run history. Projects,
+brand name, website, description, regional settings, prompt defaults and run history. Projects,
 schedules, runs, responses, snapshots, claims, brand mentions, analysis executions
 and review overrides are stored in PostgreSQL.
 
@@ -40,142 +40,146 @@ descriptions are retained without automatically loading external assets.
 This is a local, single-user application. Add authentication and authorization before
 making the application available to other users or exposing it publicly.
 
-## Projects and analysis comparisons
+# App description and explanation of design decisions
 
-1. Choose **New project** and enter its brand name, website, optional description
-   and default prompts. Descriptions appear in the project list. **Edit project**
-   updates its description and prompt list; project defaults can contain up to
-   ten prompts or be left empty.
-2. **New run** proposes **Use project prompts**. Choose **Customize for this run**
-   to edit that run's list without changing the saved defaults, then select its
-   providers. Runs require 1–10 nonempty prompts and retain copies of their prompts
-   and brand details. Later project edits never change saved runs.
-3. Use **Archive project** to remove a project from the active group without
-   deleting its runs or analysis history. Archived projects remain selectable and
-   readable; **Restore project** enables new runs and analyses again.
-4. Open a run's **Analysis history** tab to compare saved executions. New runs
-   include one level of internal links by default. Clear **Include one level of
-   internal links**, then choose **Analyse saved responses** to create a comparison
-   using direct pages only. Toggle it back on for another execution with links.
-5. Choose **View results** on an execution to inspect its own claims, outcomes and
-   captured pages. Expand the execution row for model, input/output tokens, website
-   fetching time, claim-analysis time and per-step diagnostics.
+## Projects
 
-Each project supports one schedule. Choose **Set schedule** to select daily,
-weekly or monthly recurrence, local time, timezone and AI providers, then enable
-it. Weekly schedules select a weekday; monthly schedules select a day number,
-using the month's last day when that number does not exist. Daylight-saving gaps
-shift the time forward by the gap; repeated clock times run once. Scheduled runs
-use the project's current saved prompts, including later project edits, and make
-billable provider and analysis requests.
+Users can create a new project by filling in the following fields:
 
-Use **Pause** or **Resume** to control automatic runs. Archiving a project or
-clearing its default prompts pauses its schedule; restoring the project or adding
-prompts leaves it paused until explicitly resumed. After downtime, the worker
-queues at most one overdue run per project and moves to the next future slot.
-A due slot is skipped if that project already has a queued/running run or analysis.
-The schedule panel shows the next run and the last skip reason.
+- Brand name - required, 400-character limit.
+- Brand website - required, 400-character limit.
+- Description - optional, 2000-character limit, helps users understand what information this project will collect and verify.
+- Competitor brands - optional, up to 30 names separated by semicolons, a simple list of competitors to find mentions of within AI provider responses.
+- Regional context - optional, fields: Target market, Response language, Preferred currency, values that will be used as a system context with every API request to the API providers.
+- Project prompts - up to 10 prompts, 6000-character limit for each, a list of project-specific prompts. This list is used for default values for manual runs and scheduled runs.
 
-Projects also have regional context: market (country/territory), response language,
-currency and regional timezone. With no explicit project region, new manual and
-scheduled runs use suggested defaults for a recognized schedule timezone (for
-example, `Europe/Amsterdam` suggests Netherlands, `nl-NL` and EUR). UTC, fixed
-offsets and unmapped zones have no inferred market. **Edit project → Set explicit
-project region** overrides these suggestions; **Use timezone defaults** prefills
-the editable fields. Changing the schedule's timezone never overwrites an explicit
-project region. Scheduling timezone still determines when the run starts.
+Users might archive a project - to avoid losing the data, I made a decision to not delete projects and all the information linked to them in order to not lose potentially valuable information. Archived projects do not execute scheduled runs after archiving confirmation.
 
-The project card and new-run modal preview the effective context. Each run saves
-its own region snapshot, so later settings changes cannot relabel old responses.
-All providers receive regional instructions; OpenAI and Claude also receive country
-and timezone search hints, and Perplexity receives country and supported language
-hints. Gemini uses the shared instructions, including in native batch requests.
-Regional instructions ask for local offers and transparent currency, VAT/tax,
-billing-period and date qualifications, without inventing or silently converting
-prices. They guide model/search behavior; they do not relocate the API server or
-guarantee local prices. Website requests send the saved language preference, but
-IP-based localization and cookies can still affect returned content. Use a suitable
-regional brand URL where available; same-origin fetching restrictions still apply.
-With internal links enabled, the fetcher prioritizes an advertised same-origin
-`hreflang` alternative for the requested market before ordinary child links. It
-keeps the existing one-level crawl and 20-page budget; it never invents locale URLs
-or fetches another origin. Snapshots record the requested language, returned HTML
-and HTTP languages, final URL and advertised locale links. These are capture
-diagnostics, not proof of local billing. Cheerio parses server HTML and cannot
-execute a currency selector, authenticate at checkout or relocate the server.
-Extraction and review retain the saved market context and are instructed not to
-treat unlike-market prices as contradictions merely because their amounts differ.
-Requested currency and language are audience preferences, not website requirements.
-New recommendations must reference eligible claim IDs from their own review batch.
-Website corrections require verified contradictory quotations corroborated by another
-captured page on the brand origin. A captured USD page for an NL/EUR audience alone
-cannot justify currency conversion, local-price or VAT changes. Regional uncertainty
-uses fixed, conditional verification guidance, labelled **Verification needed**;
-unsupported proposals are retained in ignored-reference diagnostics. These checks
-add no analysis requests. Historical recommendations retain their saved wording;
-rerun analysis of saved responses to generate recommendations under the new policy.
+### Scheduled runs
 
-When a regional pricing request has no verified local offer, the interface shows
-informational regional-pricing tags and a compact general notice. This does not
-change factual scores, provider verdicts, or run/analysis completion status.
-Provider and run incompleteness still reflects missing responses, extraction or
-review failures, incomplete factual coverage, and failed website fetches.
-The existing evidence-review request assesses regional
-pricing separately; verification requires a captured, same-origin quotation for
-the relevant offer that explicitly establishes the requested market and currency.
-A country heading or market label can apply to the price card below it; country,
-offer and price need not occur in a single sentence. The saved quotation retains
-that surrounding context so later display checks can verify it too. Matching
-language, a bare dollar sign or EUR elsewhere on a page is insufficient.
-The model judges offer relevance; local checks verify the quote, origin, market
-and currency signals. Ambiguous cases remain incomplete. This adds no model
-requests. Legacy results without regional verification retain their factual scores
-and receive the same informational regional tags; original saved outputs are
-retained. Historical regional-only warnings are removed from derived error fields,
-and a regional-only partial status becomes completed when the saved diagnostics
-establish successful processing. Ambiguous histories keep their saved status.
-Displayed regional flags and their informational notices are recomputed
-using current validation rules; availability-only statements and unspecified VAT
-disclosures do not invalidate a verified price. Actual free-offer claims still
-require evidence. Reanalyse saved responses to produce a new model assessment.
+Users can set a scheduled run for a project using project-specific prompts saved in the project settings. The schedule might be paused and resumed at any time.
 
-**New project / Edit project → Competitor brands** accepts names separated by
-semicolons, for example `OpenAI; Google; Perplexity`. Empty entries are ignored;
-whitespace is normalized and duplicate names are removed case-insensitively.
-Track up to 30 names of up to 400 characters each. The project's own brand cannot
-also be a competitor. Clearing the field removes competitors from future runs.
-Manual and scheduled runs snapshot the configured list, so editing a project never
-changes an earlier run's tracked brands. Older runs without a list show no tracked
-competitors.
+Schedule settings allow users to set up the date of the run, timezone and AI providers.
 
-Each response shows competitor mentions beside brand mentions, with per-brand
-counts and the exact matched text/character positions. Matching is literal,
-case-insensitive and tolerant of whitespace; it excludes longer-word substrings,
-URLs, bare domains, email addresses, prompts and search-result metadata. Each
-configured name is counted independently, including overlapping names. Successful
-answers show zero for configured names that do not occur; failed answers show
-unavailable. Detection runs locally on saved response text, adds no AI requests,
-and does not inject competitor names into provider prompts or expand website fetching.
+### Run details
 
-Scheduling runs inside the existing database worker. Keep the app/worker running
-and the host machine awake; the browser tab can be closed. The local setup does
-not install an OS service or deploy a cloud scheduler.
+Detailed description of the last run. Users can switch between different runs using the Run history select dropdown (runs are sorted by execution time in descending order). Saved runs preserve their settings, and historical analyses retain their own claims and captured evidence.
 
-Reanalysis reuses the saved provider answers; it does not rerun their original
-prompts. It fetches website pages again and makes new, billable analysis-model
-requests. Website content and model output can change between executions, so
-comparisons are not controlled experiments. Each execution retains its settings,
-captured pages, analysis, usage, timings and errors. The displayed analysis time
-includes page collection and claim analysis, excluding original provider requests.
-Individual extraction calls and evidence-review batches can overlap, so their
-times should not be added to estimate wall-clock execution time. Execution details
-record each review batch's candidate count, duration, usage and any failure.
+The Run details area contains all the information: brand and website, regional context, competitor brands list, selected AI providers and models, and the list of prompts used for this run.
 
-The database migration groups existing runs into projects by their stored brand
-name and website and preserves their saved analysis as historical executions.
-Project prompt defaults are initialized from each project's latest run without
-changing that run or its history. Timings and step details that were never recorded
-remain unavailable.
+## New run
+
+Allows users to execute the AI visibility checkup manually. Manual runs and scheduled runs are separated by an extra field in the database - this might be helpful in the future for reports and analytics.
+
+Each new run is queued into the list of runs to execute and waits for the previous run to complete.
+
+Users can set AI providers for a manual run and replace the prompts list with their own prompts unique to this manual run. Project-specific prompts are set by default for each new run. Both the UI and API check for data completion before execution.
+
+After the user clicks on the Run analysis button, a new execution job appears in the queue and starts working as soon as the previous active run completes.
+
+The runs list updates every second while a run is active, which allows users to see the provisional execution results and detailed information about each step.
+
+## Run steps
+
+### Step 1 - Sending prompts to AI providers
+
+In order to avoid potential context contamination, prompts will be executed separately for each provider. The trade-off here is focused on preserving the quality of the output in exchange for additional token usage.
+
+Each prompt will be executed together with system information about the preferred currency, target market and response language to achieve better quality and authenticity of the AI provider response.
+
+For each AI provider, the models chosen to keep costs down to avoid unnecessary resource allocation.
+
+Prompts will be executed simultaneously for each provider in independent queues for a faster response.
+
+### Step 2 - Fetching brand website data
+
+To validate the claims extracted from the AI providers' output, the app fetches data from the client website and any same-origin pages cited in the AI providers' output. Also, if the website contains an internal links list, those links will be added for data fetching. Internal links are fetched only one level deep in this app.
+
+### Step 3 - Claim extraction
+
+In order to filter claims from any irrelevant data - opinions, suggestions, other brand claims, questions asked in the output - the app sends the AI provider outputs to an analysis model (in this example, I'm using the ChatGPT API as the analysis provider). Only factual claims will be extracted from AI provider outputs.
+
+Claim extraction requests will be sent for each prompt output sequentially to avoid possible context contamination. The trade-off here is simple as well - better traceability, execution pipeline stability and quality of output in exchange for increased token usage and increased cost.
+
+### Step 4 - Final analysis
+
+For the final analysis, the app sends the fetched brand website and cited links data to the analysis model together with claims collected in the previous steps to check all the claims and detect any false claims, inconsistencies and information gaps on the client website.
+
+Because the claims list might be long, I've made a decision to send claims in batch requests, with 10 candidates per analysis request. Analysis execution order will be displayed in the UI together with detailed information about each run (token usage, cost, execution time, result).
+
+Successful responses and completed analysis batches remain available when another request fails.
+
+## Results area
+
+The Results area provides extended information about the execution results. At the top of the page, users can see the execution details - total tokens, estimated run cost, distinct claims and page snapshots fetched. Also, there is a separate area for run notices providing some additional valuable information collected during the analysis.
+
+Below the run information, users can see a table with detailed information about each AI provider run - prompts completed, execution time, tokens spent for all requests, estimated costs in USD, outcome/verdict, final score and % of accurate mentions. Accurate mentions means confirmed or manually approved mentions divided by all evaluated claim mentions.
+
+Also, a "Local price unverified" warning sign with a popup will appear if there is any inconclusive information in the AI provider output regarding prices.
+
+The Final score is calculated separately for each AI provider:
+
+$$
+\text{Final score} =
+\frac{\sum_{i=1}^{n}(m_i \times s_i)}
+     {\sum_{i=1}^{n}m_i}
+$$
+
+Where:
+
+- \(n\) is the number of evaluated claims.
+- \(m_i\) is the number of mentions of claim \(i\) by this provider.
+- \(s_i\) is the claim score: Supports = 100, Contradicts = 60,
+  Mixed = 30, Nothing relevant = 0.
+
+Manual reviews override the evidence score: Accurate = 100, Inaccurate = 0.
+Clearing a review restores the evidence score.
+
+Within each claim, identical quotations from the same response count once,
+even when linked to multiple citations.
+
+The result is rounded to two decimal places and displayed to one.
+Incomplete coverage uses evaluated claims only and shows a Partial label.
+With no evaluated claims, the interface displays "0% - No evaluated claims".
+Regional-pricing warnings do not affect the score.
+
+The last row of the table contains information about the analysis execution.
+
+Below the table, users can find four tabs with information about the final analysis:
+
+### Analysis & claims
+
+Final analysis execution response.
+
+- Analysis message provided with summary information about the collected analytics data. Might be empty in some cases (empty analysis data, no conflicts or inconsistencies found).
+- Brand claims - a full list of claims extracted from model outputs represented as a dropdown element. Clicking on that element reveals information about the claim collected, its relevance, the number of times it was mentioned and the regional pricing verification message. Users can mark each claim Accurate or Inaccurate and evaluate the claim as correct or wrong, which will affect the final score for the model. The area below provides information about the website evidence found and mentions made in the AI provider outputs. Website links are added as well to help users find the information mentioned in the evidence.
+- Prioritised recommendations - a list of recommendations address problems supported by website evidence. Provided with a priority evaluation to help users understand the significance of each recommendation.
+
+### Responses
+
+A list of each response for each prompt sent to AI providers with detailed information and execution status.
+
+Each response is provided with extended information about the model used, tokens spent on the request, request time, estimated cost and brand/competitor brand mention counters.
+
+Depending on the results, two collapse elements appear: brand and competitor brand mentions with line numbers from the response.
+
+Below the brand mentions area, users can find the full output from the model formatted in Markdown.
+
+### Website evidence
+
+A list of data fetched from the brand website, collected internal links and cited same-origin resources.
+
+Each list collapse item contains filtered information from the website in order to optimize the final analysis process and avoid spending input tokens on irrelevant information from the website, such as SVG images, cookie banners, scripts, stylesheets, tracking code, repetitive navigation and unrelated markup. Below the collected information, users can find extracted page text as well.
+
+### Analysis history
+
+A list of executions of steps 2, 3 and 4 in one process. Above the executions list, users have two elements: an option to include/exclude internal links from the brand website and a button to run the analysis again using the same original AI provider output.
+
+The executions table provides extended information about the analysis process and updates the status and metrics during execution in live mode.
+
+Each execution is provided with a detailed description of the analysis made, cost estimation, execution time, website fetching time and tokens spent overall on the analysis execution.
+
+Each step appears in the list below the execution information. For each step, users can check the timestamps, total execution time, tokens spent (provided with a detailed token usage description in a popup message), estimated cost and status of the analysis step.
 
 ## Credentials and model routes
 
@@ -316,9 +320,11 @@ and the provider console before manually retrying an interrupted batch.
   establishes checkability, not truth. This uses one extraction call per response
   (at most two concurrently) plus review batches of at most ten candidates, with
   at most two review requests running concurrently. All calls are included in
-  analysis usage. Each request has a 180-second timeout. If a batch fails, other
+  analysis usage. Each request has a 300-second timeout. If a batch fails, other
   completed batches are retained; only its unreviewed candidates remain unscored.
-- Extraction requests use a 16,000-token output budget and low reasoning effort.
+- Extraction requests use a 16,000-token output budget and medium reasoning effort
+  to separate independent facts and retain material conditions. This can use more
+  reasoning tokens and time than low effort; actual usage remains recorded per step.
   The budget includes both reasoning and structured output, so it is larger than
   the provider answer being analysed. Extraction asks for concise criteria and
   passage IDs rather than generated quotations. Length-limited results are never
@@ -346,10 +352,22 @@ and the provider console before manually retrying an interrupted batch.
   references to the original URL and quotation. The model cannot abbreviate a
   quotation or combine several candidates into a shared verdict. Unknown passage
   IDs and duplicate candidate results are reported as incomplete review coverage.
+  The structured review schema restricts claim references to the exact IDs in
+  that batch, preventing abbreviated or invented identities. Invalid structured
+  output fails that batch while preserving successful batches.
+  Review output is bounded to that batch's candidate count, concise explanations,
+  at most six evidence passages per claim, and three recommendations per batch.
+  These limits leave room for structured results within the 16,000-token output
+  allowance; an actual output-limit stop still produces an incomplete batch.
   Passages overlap at boundaries and share a 50,000-character budget, with unused
   space from short pages redistributed to longer ones. Different assertion wording
   retains independent evidence and provider-specific quantities, scope and
   qualifiers. Exact duplicate assertions are consolidated in code after review.
+  Review also receives each involved provider answer's bounded original excerpts
+  once per batch, so governing introductions and table headers remain available.
+  This source context establishes the assertion, never website evidence. Captured
+  page timestamps identify when an observed price was seen; an answer's own
+  verification-date note is provenance, not a requirement for an on-page date.
   The independent review also classifies target-brand/product relevance from the
   provider's assertion and captured context. A product name need not literally
   contain the configured brand name; competitor-only assertions are excluded and
@@ -361,6 +379,28 @@ and the provider console before manually retrying an interrupted batch.
   differing claim verdicts produce a Mixed rollup. Providers with no claims or
   incomplete analysis have no aggregate verdict. Older claims without separate
   source assessments fall back to their saved claim evidence.
+- Claims isolate independently checkable facts, including prices, storage and tax
+  inclusion. Subjective recommendations in a table row are omitted from its price
+  claim, while conditions such as market, billing period and checkout-total scope
+  are preserved. Missing proof of a separate VAT assertion does not contradict a
+  supported advertised price.
+- Each new evidence decision includes an explanation displayed beside its exact
+  quotation. A contradiction requires an explicit incompatible fact under
+  comparable conditions; silence or missing qualifiers remain inconclusive. An
+  individual passage cannot receive `Mixed`: that verdict is derived only from
+  supporting and contradicting evidence. Historical decisions remain readable.
+  The review also identifies unsupported aspects of each full claim across its
+  selected evidence, including asserted parentheticals and qualifications. If any
+  remain, the server downgrades `Supports` to `Nothing relevant` and explains the
+  missing proof. Genuine contradictions remain conflicts. This enforces consistency
+  with identified gaps; identifying those gaps remains a model judgment.
+- Provider requests default to five minutes (`PROVIDER_TIMEOUT_MS=300000`).
+  ChatGPT answers have a 16,000-token output allowance, shared by reasoning and
+  visible text; other providers retain their 4,096-token allowance. New responses
+  record their finish reason and output allowance. Responses cut short by an
+  output limit, filtering or another unfinished condition retain their partial
+  text, sources and usage, but show an error and are excluded from claim analysis.
+  Historical responses without finish metadata cannot be diagnosed retroactively.
 - Price comparisons exclude evidence clearly belonging to a different market,
   using captured country context corroborated by the page's returned locale or
   regional URL. Explicit foreign-market claims retain their own factual scope.
@@ -369,11 +409,15 @@ and the provider console before manually retrying an interrupted batch.
   checks still apply separately for each provider.
 - Supports = 100%, Contradicts = 60%, Mixed = 30%, Nothing relevant = 0%, as specified.
   Supporting and contradicting evidence together produce Mixed/Conflicting.
-  The provider evidence score is the mention-weighted mean, not a probability that
-  the answer is correct or applicable to a requested market. The confirmed-mention
-  percentage is separate: confirmed mentions divided by extracted mentions.
+  The provider final score is the mention-weighted mean, not a probability that
+  the answer is correct or applicable to a requested market. Accurate mentions
+  separately show the percentage of evaluated mentions confirmed by evidence or
+  marked accurate, excluding those marked inaccurate.
 - Accurate overrides score 100%; Inaccurate overrides score 0%; clearing the override
-  restores the evidence verdict. Original evidence and outcomes remain available.
+  restores the evidence-based score. Provider totals update after saving; original
+  evidence and outcomes remain unchanged. Incomplete coverage shows the available
+  score with a Partial label. Providers without evaluated claims display 0% with
+  “No evaluated claims”; this is an empty-state display, not an accuracy assessment.
 - “Needs Update” means a brand-page quotation conflicts with corroborating evidence
   on another page of the same brand origin and warrants human review. An AI claim
   alone cannot establish that the website is wrong. Missing citations never imply falsehood.
@@ -401,9 +445,10 @@ and the provider console before manually retrying an interrupted batch.
 ## Data and architecture
 
 `src/features/visibility` separates provider adapters, website fetching, analysis,
-scoring, input validation, persistence, execution and UI components. `src/theme`
-is the shared Ant Design theme. Route handlers contain request validation and
-transport concerns; application logic lives in the feature modules.
+scoring, input validation, persistence, execution and UI components. The UI uses
+Ant Design's default theme through `src/app/providers.tsx`. Route handlers contain
+request validation and transport concerns; application logic lives in the feature
+modules.
 
 Prisma models: `VisibilityProject`, `VisibilityRun`, `AnalysisExecution`,
 `ProviderResult`, `WebsiteSnapshot`, `VisibilityClaim`, and `ClaimMention`.

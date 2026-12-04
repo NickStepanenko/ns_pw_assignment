@@ -437,6 +437,44 @@ function responseBase(
   };
 }
 
+function outputTokenLimit(provider: ProviderId) {
+  // Reasoning and visible answer tokens share the OpenAI output budget.
+  return provider === "chatgpt" ? 16_000 : 4096;
+}
+
+function responseCompletion(
+  result: { text: string; finishReason: string; rawFinishReason?: string },
+  maxOutputTokens: number,
+): Pick<ProviderResponse, "status" | "error" | "completion"> {
+  let error: string | null = null;
+  if (result.finishReason === "length")
+    error = `The provider reached the ${maxOutputTokens}-token output limit before completing its answer.`;
+  else if (result.finishReason === "content-filter")
+    error =
+      "The provider's content filter stopped the answer before completion.";
+  else if (result.finishReason === "tool-calls")
+    error =
+      "The provider stopped at a tool request without completing a final answer.";
+  else if (result.finishReason !== "stop")
+    error = "The provider did not report a completed answer.";
+  else if (!result.text.trim())
+    error = "The provider returned no final answer text.";
+  return {
+    status: error ? "failed" : "succeeded",
+    error: error
+      ? `${error} Available output and token usage were retained. This response is excluded from claim analysis.`
+      : null,
+    completion: {
+      status: error ? "incomplete" : "complete",
+      finishReason: result.finishReason,
+      ...(result.rawFinishReason !== undefined
+        ? { rawFinishReason: result.rawFinishReason }
+        : {}),
+      maxOutputTokens,
+    },
+  };
+}
+
 export async function executeProvider(
   provider: ProviderId,
   prompt: string,
@@ -456,10 +494,10 @@ export async function executeProvider(
       system: regionalInstruction(options.region),
       tools: resolved.tools,
       include: provider === "perplexity" ? { responseBody: true } : undefined,
-      maxOutputTokens: 4096,
+      maxOutputTokens: outputTokenLimit(provider),
       maxRetries: 0,
       abortSignal: AbortSignal.timeout(
-        timeoutMs("PROVIDER_TIMEOUT_MS", 120_000),
+        timeoutMs("PROVIDER_TIMEOUT_MS", 300_000),
       ),
       providerOptions:
         provider === "chatgpt"
@@ -525,7 +563,7 @@ export async function executeProvider(
     );
     return {
       ...response,
-      status: "succeeded",
+      ...responseCompletion(result, outputTokenLimit(provider)),
       text: result.text,
       citations: citationsFrom(result.sources, result.text),
       sources,
@@ -595,7 +633,7 @@ async function executeNativeBatch(
         const sources = item.content.filter((part) => part.type === "source");
         response = {
           ...response,
-          status: "succeeded",
+          ...responseCompletion(item, outputTokenLimit(provider)),
           text: item.text,
           citations: citationsFrom(sources, item.text),
           sources: sourcesFrom(sources, provider),
@@ -632,7 +670,7 @@ async function executeNativeBatch(
         model: request.model,
         prompt: request.prompt,
         system: regionalInstruction(options.region),
-        maxOutputTokens: 4096,
+        maxOutputTokens: outputTokenLimit(provider),
         tools: resolved.tools,
         providerOptions:
           provider === "chatgpt" ? { openai: { store: false } } : undefined,

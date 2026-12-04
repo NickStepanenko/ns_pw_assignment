@@ -109,6 +109,13 @@ export type ProviderResponse = {
   durationMs: number;
   usage: Usage;
   error: string | null;
+  // Absent on historical responses whose provider completion reason was not saved.
+  completion?: {
+    status: "complete" | "incomplete";
+    finishReason: string;
+    rawFinishReason?: string;
+    maxOutputTokens: number;
+  };
   searchEnabled: boolean;
   brandMentions?: BrandMentions;
   competitorMentions?: CompetitorMentions;
@@ -145,6 +152,7 @@ type ClaimEvidence = {
   quote: string;
   verdict: Verdict;
   verified: boolean;
+  reason?: string;
 };
 type ClaimMention = {
   responseId: string;

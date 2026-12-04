@@ -296,8 +296,13 @@ type ModelPrompt = {
     sources?: ProviderResponse["sources"];
   };
   suppliedData?: {
+    responseContexts: {
+      responseId: string;
+      excerpts: { id: string; text: string }[];
+    }[];
     snapshots: {
       url: string;
+      fetchedAt: string;
       excerpts: { id: string; text: string }[];
     }[];
     claims: {
@@ -332,10 +337,12 @@ type FixtureEvidence = {
   url?: string;
   quote?: string;
   verdict?: Claim["verdict"];
+  reason?: string;
 };
 type FixtureReviewClaim = {
   sourceClaimId?: string;
   sourceClaimIds?: string[];
+  unsupportedAspects?: string[];
   evidence: FixtureEvidence[];
   needsUpdateUrls: string[];
   regionalPricing?: {
@@ -353,7 +360,13 @@ function fixtureEvidence(prompt: ModelPrompt, evidence: FixtureEvidence[]) {
     if (item.excerptId)
       return {
         excerptId: item.excerptId,
-        ...(item.verdict ? { verdict: item.verdict } : {}),
+        ...(item.verdict
+          ? {
+              verdict: item.verdict,
+              reason:
+                item.reason ?? "The selected passage establishes this verdict.",
+            }
+          : {}),
       };
     const page = prompt.suppliedData!.snapshots.find(
       (snapshot) => snapshot.url === item.url,
@@ -364,7 +377,13 @@ function fixtureEvidence(prompt: ModelPrompt, evidence: FixtureEvidence[]) {
     assert.ok(excerpt, `Fixture quotation was not supplied: ${item.quote}`);
     return {
       excerptId: excerpt.id,
-      ...(item.verdict ? { verdict: item.verdict } : {}),
+      ...(item.verdict
+        ? {
+            verdict: item.verdict,
+            reason:
+              item.reason ?? "The selected passage establishes this verdict.",
+          }
+        : {}),
     };
   });
 }
@@ -480,6 +499,7 @@ function analysisModel(
               : (claim.sourceClaimIds ?? []);
             return ids.map((sourceClaimId) => ({
               sourceClaimId,
+              unsupportedAspects: claim.unsupportedAspects ?? [],
               evidence: fixtureEvidence(prompt, claim.evidence),
               needsUpdateUrls: claim.needsUpdateUrls,
               regionalPricing: claim.regionalPricing
@@ -537,14 +557,27 @@ test("extraction and review retain saved regional context without treating it as
     modelId: "mock-analysis",
   }));
   assert.equal(model.doGenerateCalls.length, 2);
-  for (const call of model.doGenerateCalls) {
+  for (const [stage, call] of model.doGenerateCalls.entries()) {
     const user = call.prompt.find((message) => message.role === "user");
     const content = user?.content.find((part) => part.type === "text");
     assert.ok(content?.type === "text");
     assert.deepEqual(JSON.parse(content.text).regionalContext, region);
     const system = call.prompt.find((message) => message.role === "system");
     assert.ok(system);
-    assert.match(system.content, /Never invent missing qualifiers/);
+    assert.match(system.content, /Never invent (?:missing )?qualifiers/);
+    if (stage === 0) {
+      assert.match(system.content, /atomic assertions/);
+      assert.match(system.content, /separate tax-treatment fact/);
+      assert.match(
+        system.content,
+        /Distinguish product terms from answer provenance/,
+      );
+      assert.doesNotMatch(
+        system.content,
+        /For every reviewed claim return regionalPricing/,
+      );
+      continue;
+    }
     assert.match(system.content, /does not by itself contradict a claim/);
     assert.match(system.content, /claims, summaries and recommendations/);
     assert.match(system.content, /audience preferences, not requirements/);
@@ -777,15 +810,11 @@ test("recommendations cannot borrow a claim identity outside the current review 
     model,
     modelId: "mock-analysis",
   }));
-  assert.equal(result.claims[0].outcome, "Confirmed");
+  assert.deepEqual(result.claims, []);
   assert.deepEqual(result.recommendations, []);
-  assert.ok(
-    result.ignoredReferences?.some(
-      (item) =>
-        item.kind === "recommendation" &&
-        /outside this batch/.test(item.reason),
-    ),
-  );
+  assert.equal(result.summary, "");
+  assert.equal(result.responseCoverage?.[0].status, "incomplete");
+  assert.match(result.error ?? "", /could not be completed/);
 });
 
 test("claim extraction leaves room for structured facts and reasoning without reducing evidence-review reasoning", async () => {
@@ -833,7 +862,7 @@ test("claim extraction leaves room for structured facts and reasoning without re
   assert.equal(result.responseCoverage?.[0].status, "extracted");
   assert.equal(model.doGenerateCalls.length, 2);
   assert.equal(model.doGenerateCalls[0].maxOutputTokens, 16000);
-  assert.equal(model.doGenerateCalls[0].reasoning, "low");
+  assert.equal(model.doGenerateCalls[0].reasoning, "medium");
   assert.equal(model.doGenerateCalls[1].reasoning, undefined);
   assert.equal(events[0].usage.outputTokens, 9000);
   assert.equal(result.usage.outputTokens, 9020);
@@ -1272,14 +1301,9 @@ test("extraction excludes website-body facts and review cannot invent source cla
     JSON.stringify(model.doGenerateCalls[0].prompt),
     /99 days/,
   );
-  assert.equal(result.claims.length, 1);
-  assert.equal(result.claims[0].text, rawClaim.text);
-  assert.equal(result.claims[0].outcome, "Inconclusive");
-  assert.equal(result.ignoredReferences?.[0].claim, "invented-id");
-  assert.match(
-    result.ignoredReferences?.[0].reason ?? "",
-    /unknown extracted claim/,
-  );
+  assert.deepEqual(result.claims, []);
+  assert.equal(result.responseCoverage?.[0].status, "incomplete");
+  assert.match(result.error ?? "", /could not be completed/);
 });
 
 test("a valid response excerpt ID does not make an unsupported candidate assertion factual", async () => {
@@ -2369,6 +2393,14 @@ test("independent review IDs reject unknown or ineligible entries without borrow
       [snapshot],
       async () => ({ model, modelId: "mock-analysis" }),
     );
+    if (mode === "unknown") {
+      assert.deepEqual(result.claims, []);
+      assert.equal(result.summary, "");
+      assert.deepEqual(result.recommendations, []);
+      assert.equal(result.responseCoverage?.[0].status, "incomplete");
+      assert.match(result.error ?? "", /could not be completed/);
+      continue;
+    }
     assert.equal(result.claims.length, 1, mode);
     assert.equal(result.claims[0].text, rawClaim.text, mode);
     assert.equal(result.claims[0].outcome, "Inconclusive", mode);
@@ -2387,6 +2419,7 @@ test("independent review IDs reject unknown or ineligible entries without borrow
 
 test("duplicate independent assessments invalidate only that candidate's verdict", async () => {
   const second = "Acme ships worldwide.";
+  const opinion = "Acme is the best.";
   const secondPage = extractSnapshot(
     `<main>${second}</main>`,
     `${input.brandUrl}shipping`,
@@ -2394,7 +2427,7 @@ test("duplicate independent assessments invalidate only that candidate's verdict
   const model = analysisModel((prompt) => {
     if (prompt.response)
       return {
-        claims: [rawClaim.mentions[0].quote, second].map((text) => ({
+        claims: [rawClaim.mentions[0].quote, second, opinion].map((text) => ({
           text,
           quote: text,
           citedUrl: null,
@@ -2404,6 +2437,16 @@ test("duplicate independent assessments invalidate only that candidate's verdict
     return {
       summary: "This conflicting duplicate assessment must not be summarized.",
       recommendations: [],
+      claimChecks: prompt.suppliedData!.claims.map((claim) => ({
+        sourceClaimId: claim.id,
+        eligibility: claim.text === opinion ? "subjective" : "factual",
+        reason:
+          claim.text === opinion
+            ? "The ranking does not define an objective comparison."
+            : "The provider asserts an objectively checkable product fact.",
+      })),
+      // Three decisions fit this three-candidate batch, but the repeated
+      // identity must still be rejected without losing the other valid fact.
       claims: [
         {
           sourceClaimId: first.id,
@@ -2427,7 +2470,7 @@ test("duplicate independent assessments invalidate only that candidate's verdict
   });
   const result = await analyseRun(
     input,
-    [response],
+    [{ ...response, text: `${response.text} ${opinion}` }],
     [snapshot, secondPage],
     async () => ({ model, modelId: "mock-analysis" }),
   );
@@ -2606,7 +2649,7 @@ test("a timed-out review batch preserves other batches and records an explicit i
   assert.equal(failed.batchCount, 3);
   assert.equal(failed.claimCount, 10);
   assert.match(failed.error ?? "", /timed out/i);
-  assert.match(failed.error ?? "", /180 seconds/);
+  assert.match(failed.error ?? "", /300 seconds/);
   assert.equal(failed.usage.totalTokens, null);
   assert.equal(result.usage.totalTokens, null);
   assert.ok(!JSON.stringify({ result, events }).includes("secret-sensitive"));
@@ -2672,8 +2715,9 @@ test("review batches reject eligibility and evidence IDs belonging to another ba
   assert.ok(!result.claims.some((claim) => claim.text === facts[10]));
   assert.equal(result.responseCoverage?.[0].status, "incomplete");
   assert.ok(!result.summary.includes("cross-batch conclusion"));
-  assert.ok(
-    result.ignoredReferences?.some((item) => item.reason.includes("unknown")),
+  assert.match(
+    result.error ?? "",
+    /Evidence review batch 2 of 2 could not be completed/,
   );
 });
 
@@ -3383,4 +3427,639 @@ test("analysis emits per-step timing and token usage for debugging without expos
   assert.equal(failed[0].status, "failed");
   assert.equal(failed[0].usage.totalTokens, null);
   assert.ok(!JSON.stringify(failed).includes("secret-sensitive"));
+});
+
+test("review keeps a table's factual price and VAT assertions independent of subjective notes", async () => {
+  const localInput: RunInput = {
+    ...input,
+    region: {
+      countryCode: "NL",
+      currency: "EUR",
+      language: "en-GB",
+      timeZone: "Europe/Amsterdam",
+    },
+  };
+  const tableRow =
+    "| Acme Entry | €4.99 per month | Best value for everyday tasks. |";
+  const answer = `For the Netherlands, prices below include VAT.\n\n| Plan | Price | Note |\n|---|---|---|\n${tableRow}`;
+  const price = "Acme Entry costs EUR 4.99 per month in the Netherlands.";
+  const tax = "Acme Entry's EUR 4.99 monthly price includes VAT.";
+  const captured = "Nederland. Acme Entry costs EUR 4.99 per month.";
+  const priceReason =
+    "The Netherlands pricing section lists the same Acme Entry monthly amount of EUR 4.99.";
+  const taxReason =
+    "The page lists the monthly amount but says nothing about VAT inclusion. Missing tax terms do not contradict the provider's assertion.";
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? {
+          claims: [price, tax].map((text) => ({
+            subject: "Acme Entry",
+            text,
+            quote: tableRow,
+            citedUrl: input.brandUrl,
+          })),
+        }
+      : {
+          summary:
+            "The monthly price is supported; VAT inclusion is unverified. No contradictory fact was captured.",
+          recommendations: [],
+          claims: prompt.suppliedData!.claims.map((claim) => ({
+            sourceClaimId: claim.id,
+            unsupportedAspects:
+              claim.text === tax
+                ? ["VAT inclusion is not established by the captured page."]
+                : [],
+            evidence: [
+              {
+                url: input.brandUrl,
+                quote: captured,
+                verdict: claim.text === price ? "Supports" : "Nothing relevant",
+                reason: claim.text === price ? priceReason : taxReason,
+              },
+            ],
+            needsUpdateUrls: [],
+            regionalPricing: {
+              status: claim.text === price ? "verified" : "incomplete",
+              reason:
+                claim.text === price
+                  ? "The captured country section establishes this monthly EUR offer."
+                  : "The page does not establish VAT inclusion.",
+              evidence:
+                claim.text === price
+                  ? [{ url: input.brandUrl, quote: captured }]
+                  : [],
+            },
+          })),
+        },
+  );
+  const result = await analyseRun(
+    localInput,
+    [{ ...response, text: answer }],
+    [extractSnapshot(`<main>${captured}</main>`, input.brandUrl)],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.equal(result.claims.length, 2);
+  const priceClaim = result.claims.find((claim) => claim.text === price)!;
+  const taxClaim = result.claims.find((claim) => claim.text === tax)!;
+  assert.equal(priceClaim.outcome, "Confirmed");
+  assert.equal(priceClaim.verdict, "Supports");
+  assert.equal(priceClaim.regionalPricing?.status, "verified");
+  assert.equal(priceClaim.evidence[0].reason, priceReason);
+  assert.equal(taxClaim.outcome, "Inconclusive");
+  assert.equal(taxClaim.verdict, "Nothing relevant");
+  assert.ok(taxClaim.evidence[0].reason?.includes(taxReason));
+  assert.ok(
+    taxClaim.providerAssessments?.[0].evidence[0].reason?.includes(taxReason),
+  );
+  assert.ok(result.claims.every((claim) => !/Best value|\|/.test(claim.text)));
+  assert.ok(
+    result.claims.every((claim) => claim.mentions[0].quote.includes(tableRow)),
+  );
+  assert.ok(result.claims.every((claim) => claim.needsUpdateUrls.length === 0));
+  assert.equal(result.providerAssessments?.[0].outcome, "Inconclusive");
+  assert.equal(result.responseCoverage?.[0].status, "extracted");
+});
+
+for (const fixture of [
+  {
+    name: "different monthly prices under the same terms",
+    assertion: "Acme Pro costs EUR 20 per month.",
+    contradiction: "Acme Pro costs EUR 25 per month.",
+    reason:
+      "The provider asserts EUR 20 per month, while this page states EUR 25 per month for the same Acme Pro plan and billing period.",
+  },
+  {
+    name: "opposite free-plan availability",
+    assertion: "Acme has a free subscription.",
+    contradiction: "Acme has no free subscription.",
+    reason:
+      "The provider asserts that a free subscription exists, while this page explicitly states that no free subscription exists.",
+  },
+])
+  test(`review derives a conflict from explicit support and contradiction for ${fixture.name}`, async () => {
+    const otherUrl = `${input.brandUrl}terms`;
+    const supportReason =
+      "This page explicitly states the provider's asserted fact.";
+    const model = analysisModel((prompt) =>
+      prompt.response
+        ? {
+            claims: [
+              {
+                text: fixture.assertion,
+                quote: fixture.assertion,
+                citedUrl: input.brandUrl,
+              },
+            ],
+          }
+        : {
+            summary:
+              "Captured brand pages explicitly disagree about the same factual assertion.",
+            recommendations: [],
+            claims: prompt.suppliedData!.claims.map((claim) => ({
+              sourceClaimId: claim.id,
+              evidence: [
+                {
+                  url: input.brandUrl,
+                  quote: fixture.assertion,
+                  verdict: "Supports",
+                  reason: supportReason,
+                },
+                {
+                  url: otherUrl,
+                  quote: fixture.contradiction,
+                  verdict: "Contradicts",
+                  reason: fixture.reason,
+                },
+              ],
+              needsUpdateUrls: [otherUrl],
+            })),
+          },
+    );
+    const result = await analyseRun(
+      input,
+      [{ ...response, text: fixture.assertion }],
+      [
+        extractSnapshot(`<main>${fixture.assertion}</main>`, input.brandUrl),
+        extractSnapshot(`<main>${fixture.contradiction}</main>`, otherUrl),
+      ],
+      async () => ({ model, modelId: "mock-analysis" }),
+    );
+    assert.equal(result.claims.length, 1);
+    const claim = result.claims[0];
+    assert.equal(claim.verdict, "Mixed");
+    assert.equal(claim.outcome, "Conflicting");
+    assert.equal(claim.providerAssessments?.[0].verdict, "Mixed");
+    assert.deepEqual(
+      claim.evidence.map((item) => item.verdict),
+      ["Supports", "Contradicts"],
+    );
+    assert.deepEqual(
+      claim.evidence.map((item) => item.reason),
+      [supportReason, fixture.reason],
+    );
+    assert.deepEqual(claim.needsUpdateUrls, [otherUrl]);
+    assert.equal(result.error, null);
+  });
+
+test("historical single-excerpt Mixed evidence remains readable without an invented rationale", () => {
+  const historical = verifyAnalysis(
+    {
+      ...raw,
+      claims: [
+        {
+          ...rawClaim,
+          evidence: [{ ...rawClaim.evidence[0], verdict: "Mixed" }],
+        },
+      ],
+    },
+    input,
+    [response],
+    [snapshot],
+  );
+  assert.equal(historical.claims[0].verdict, "Mixed");
+  assert.equal(historical.claims[0].outcome, "Conflicting");
+  assert.equal(historical.claims[0].evidence[0].reason, undefined);
+});
+
+test("opposing decisions for one excerpt cannot manufacture a conflict or erase another candidate", async () => {
+  const secondFact = "Acme exports PDF files.";
+  const model = analysisModel((prompt) => {
+    if (prompt.response)
+      return {
+        claims: [rawClaim.text, secondFact].map((text) => ({
+          text,
+          quote: text,
+          citedUrl: input.brandUrl,
+        })),
+      };
+    const excerptId = prompt.suppliedData!.snapshots[0].excerpts[0].id;
+    return {
+      summary: "Review the captured product facts.",
+      recommendations: [],
+      claims: prompt.suppliedData!.claims.map((claim) => ({
+        sourceClaimId: claim.id,
+        evidence:
+          claim.text === rawClaim.text
+            ? [
+                {
+                  excerptId,
+                  verdict: "Supports",
+                  reason: "The passage states that Acme sells bicycles.",
+                },
+                {
+                  excerptId,
+                  verdict: "Contradicts",
+                  reason:
+                    "This opposing decision wrongly reuses the identical passage.",
+                },
+              ]
+            : [
+                {
+                  excerptId,
+                  verdict: "Supports",
+                  reason:
+                    "The passage separately states that Acme exports PDF files.",
+                },
+              ],
+        needsUpdateUrls: [],
+      })),
+    };
+  });
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: `${response.text} ${secondFact}` }],
+    [
+      extractSnapshot(
+        `<main>Acme sells bicycles. ${secondFact}</main>`,
+        input.brandUrl,
+      ),
+    ],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.equal(result.claims.length, 2);
+  const ambiguous = result.claims.find(
+    (claim) => claim.text === rawClaim.text,
+  )!;
+  const retained = result.claims.find((claim) => claim.text === secondFact)!;
+  assert.equal(ambiguous.outcome, "Inconclusive");
+  assert.equal(ambiguous.verdict, "Nothing relevant");
+  assert.deepEqual(ambiguous.evidence, []);
+  assert.equal(retained.outcome, "Confirmed");
+  assert.equal(retained.evidence.length, 1);
+  assert.equal(result.responseCoverage?.[0].status, "incomplete");
+  assert.ok(
+    result.ignoredReferences?.some(
+      (item) => item.kind === "evidence" && /excerpt/i.test(item.reason),
+    ),
+  );
+});
+
+test("consistent repeated excerpt decisions remain one evidence reference without a coverage warning", async () => {
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? {
+          claims: [
+            {
+              text: rawClaim.text,
+              quote: rawClaim.mentions[0].quote,
+              citedUrl: input.brandUrl,
+            },
+          ],
+        }
+      : {
+          summary: "The captured product page supports this assertion.",
+          recommendations: [],
+          claims: prompt.suppliedData!.claims.map((claim) => ({
+            sourceClaimId: claim.id,
+            evidence: [
+              "The page explicitly says Acme sells bicycles.",
+              "The same passage supports the same factual assertion.",
+            ].map((reason) => ({
+              excerptId: prompt.suppliedData!.snapshots[0].excerpts[0].id,
+              verdict: "Supports",
+              reason,
+            })),
+            needsUpdateUrls: [],
+          })),
+        },
+  );
+  const result = await analyseRun(input, [response], [snapshot], async () => ({
+    model,
+    modelId: "mock-analysis",
+  }));
+  assert.equal(result.claims[0].evidence.length, 1);
+  assert.equal(result.claims[0].verdict, "Supports");
+  assert.equal(result.claims[0].outcome, "Confirmed");
+  assert.equal(result.responseCoverage?.[0].status, "extracted");
+  assert.equal(result.error, null);
+});
+
+for (const fixture of [
+  {
+    name: "parenthetical storage capacity",
+    assertion: "Acme Pro costs EUR 20 per month (with 50 GB storage).",
+    captured: "Nederland. Acme Pro costs EUR 20 per month.",
+    unsupported: [
+      "The 50 GB storage capacity is not stated in the captured evidence.",
+    ],
+  },
+  {
+    name: "parenthetical price validity date",
+    assertion:
+      "Acme Pro costs EUR 20 per month (valid until 31 December 2027).",
+    captured: "Nederland. Acme Pro costs EUR 20 per month.",
+    unsupported: [
+      "The claimed price validity through 31 December 2027 is not stated.",
+    ],
+  },
+  {
+    name: "parenthetical VAT inclusion",
+    assertion: "Acme Pro costs EUR 20 per month (including VAT).",
+    captured: "Nederland. Acme Pro costs EUR 20 per month.",
+    unsupported: ["VAT inclusion is not stated in the captured evidence."],
+  },
+  {
+    name: "fully supported qualified monthly price",
+    assertion: "Acme Pro costs EUR 20 per month (including VAT).",
+    captured: "Nederland. Acme Pro costs EUR 20 per month (including VAT).",
+    unsupported: [],
+  },
+])
+  test(`factual support respects all asserted qualifiers: ${fixture.name}`, async () => {
+    const localInput: RunInput = {
+      ...input,
+      region: {
+        countryCode: "NL",
+        currency: "EUR",
+        language: "en-GB",
+        timeZone: "Europe/Amsterdam",
+      },
+    };
+    const model = analysisModel((prompt) =>
+      prompt.response
+        ? {
+            claims: [
+              {
+                text: fixture.assertion,
+                quote: fixture.assertion,
+                citedUrl: input.brandUrl,
+              },
+            ],
+          }
+        : {
+            summary: "The captured evidence establishes the monthly amount.",
+            recommendations: [],
+            claims: prompt.suppliedData!.claims.map((claim) => ({
+              sourceClaimId: claim.id,
+              unsupportedAspects: fixture.unsupported,
+              evidence: [
+                {
+                  url: input.brandUrl,
+                  quote: fixture.captured,
+                  verdict: "Supports",
+                  reason: "The page establishes the listed monthly amount.",
+                },
+              ],
+              needsUpdateUrls: [],
+              regionalPricing: {
+                status: "verified",
+                reason:
+                  "The selected country section lists the monthly EUR price.",
+                evidence: [{ url: input.brandUrl, quote: fixture.captured }],
+              },
+            })),
+          },
+    );
+    const result = await analyseRun(
+      localInput,
+      [{ ...response, text: fixture.assertion }],
+      [extractSnapshot(`<main>${fixture.captured}</main>`, input.brandUrl)],
+      async () => ({ model, modelId: "mock-analysis" }),
+    );
+    assert.equal(result.claims.length, 1);
+    const claim = result.claims[0];
+    assert.equal(
+      claim.text,
+      fixture.assertion,
+      "Unproven qualifiers must not silently disappear.",
+    );
+    if (fixture.unsupported.length) {
+      assert.equal(claim.verdict, "Nothing relevant");
+      assert.equal(claim.outcome, "Inconclusive");
+      assert.equal(getClaimScore(claim), 0);
+      assert.equal(claim.providerAssessments?.[0].verdict, "Nothing relevant");
+      assert.equal(claim.regionalPricing?.status, "incomplete");
+      assert.ok(claim.evidence[0].reason?.includes(fixture.unsupported[0]));
+    } else {
+      assert.equal(claim.verdict, "Supports");
+      assert.equal(claim.outcome, "Confirmed");
+      assert.equal(getClaimScore(claim), 100);
+      assert.equal(claim.regionalPricing?.status, "verified");
+    }
+    assert.equal(result.responseCoverage?.[0].status, "extracted");
+    assert.deepEqual(claim.needsUpdateUrls, []);
+  });
+
+test("complementary captured passages can jointly support every part of a qualified claim", async () => {
+  const price = "Acme Pro costs EUR 20 per month.";
+  const tax = "Acme Pro's monthly price includes VAT.";
+  const assertion = "Acme Pro costs EUR 20 per month including VAT.";
+  const taxUrl = `${input.brandUrl}taxes`;
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? {
+          claims: [
+            { text: assertion, quote: assertion, citedUrl: input.brandUrl },
+          ],
+        }
+      : {
+          summary:
+            "The pricing and tax pages together establish the qualified monthly price.",
+          recommendations: [],
+          claims: prompt.suppliedData!.claims.map((claim) => ({
+            sourceClaimId: claim.id,
+            unsupportedAspects: [],
+            evidence: [
+              {
+                url: input.brandUrl,
+                quote: price,
+                verdict: "Supports",
+                reason:
+                  "The pricing page supplies the monthly amount for Acme Pro.",
+              },
+              {
+                url: taxUrl,
+                quote: tax,
+                verdict: "Supports",
+                reason:
+                  "The tax page supplies VAT inclusion for the same monthly price.",
+              },
+            ],
+            needsUpdateUrls: [],
+          })),
+        },
+  );
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: assertion }],
+    [
+      extractSnapshot(`<main>${price}</main>`, input.brandUrl),
+      extractSnapshot(`<main>${tax}</main>`, taxUrl),
+    ],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.equal(result.claims[0].outcome, "Confirmed");
+  assert.equal(result.claims[0].verdict, "Supports");
+  assert.equal(result.claims[0].evidence.length, 2);
+  assert.equal(getClaimScore(result.claims[0]), 100);
+  assert.equal(result.error, null);
+});
+
+test("an explicit contradiction remains a conflict when another asserted qualifier is unverified", async () => {
+  const assertion = "Acme has a free subscription with 50 GB storage.";
+  const captured = "Acme has no free subscription.";
+  const missing = "The 50 GB storage capacity is not established.";
+  const model = analysisModel((prompt) =>
+    prompt.response
+      ? {
+          claims: [
+            { text: assertion, quote: assertion, citedUrl: input.brandUrl },
+          ],
+        }
+      : {
+          summary:
+            "The page explicitly denies free-plan availability; storage is not established.",
+          recommendations: [],
+          claims: prompt.suppliedData!.claims.map((claim) => ({
+            sourceClaimId: claim.id,
+            unsupportedAspects: [missing],
+            evidence: [
+              {
+                url: input.brandUrl,
+                quote: captured,
+                verdict: "Contradicts",
+                reason:
+                  "The provider asserts a free subscription exists, but the page explicitly says none exists.",
+              },
+            ],
+            needsUpdateUrls: [],
+          })),
+        },
+  );
+  const result = await analyseRun(
+    input,
+    [{ ...response, text: assertion }],
+    [extractSnapshot(`<main>${captured}</main>`, input.brandUrl)],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.equal(result.claims[0].outcome, "Conflicting");
+  assert.equal(result.claims[0].verdict, "Contradicts");
+  assert.equal(result.claims[0].evidence[0].verdict, "Contradicts");
+  assert.equal(
+    result.claims[0].providerAssessments?.[0].verdict,
+    "Contradicts",
+  );
+  assert.equal(result.responseCoverage?.[0].status, "extracted");
+});
+
+test("review receives distant governing headers in their own response contexts and the evidence capture date", async () => {
+  const firstHeader =
+    "All prices in this answer include VAT. I checked these prices on 4 December 2026.";
+  const secondHeader =
+    "All prices in this answer exclude VAT. The offer remains valid until 31 December 2026.";
+  const firstPrice = "Acme Pro costs EUR 20 per month.";
+  const secondPrice = "Acme Pro costs EUR 21 per month.";
+  const filler =
+    "Background context with no additional product claims. ".repeat(120);
+  const firstText = `${firstHeader}\n\n${filler}\n\n${firstPrice}`;
+  const secondText = `${secondHeader}\n\n${filler}\n\n${secondPrice}`;
+  const sources: ProviderResponse[] = [
+    { ...response, text: firstText },
+    { ...response, id: "second-context", provider: "gemini", text: secondText },
+    {
+      ...response,
+      id: "unused-context",
+      provider: "claude",
+      text: "There are no product assertions here.",
+    },
+  ];
+  const capturedAt = "2026-12-04T08:00:00.000Z";
+  const captured = extractSnapshot(
+    `<main>${firstPrice}</main>`,
+    input.brandUrl,
+  );
+  captured.fetchedAt = capturedAt;
+  let reviewed = false;
+  const model = analysisModel((prompt) => {
+    if (prompt.response) {
+      if (prompt.response.id === "unused-context") return { claims: [] };
+      const price =
+        prompt.response.id === response.id ? firstPrice : secondPrice;
+      return {
+        claims: [{ text: price, quote: price, citedUrl: input.brandUrl }],
+      };
+    }
+    reviewed = true;
+    const supplied = prompt.suppliedData!;
+    assert.equal(supplied.snapshots[0].fetchedAt, capturedAt);
+    assert.deepEqual(
+      new Set(supplied.responseContexts.map((context) => context.responseId)),
+      new Set([response.id, "second-context"]),
+    );
+    assert.equal(
+      supplied.responseContexts.length,
+      2,
+      "Shared response context is supplied once, not repeated per claim.",
+    );
+    for (const claim of supplied.claims) {
+      const mention = claim.mentions[0];
+      const isFirst = mention.responseId === response.id;
+      const ownHeader = isFirst ? firstHeader : secondHeader;
+      const otherHeader = isFirst ? secondHeader : firstHeader;
+      assert.ok(
+        !`${mention.contextBefore}${mention.quote}${mention.contextAfter}`.includes(
+          ownHeader,
+        ),
+        "This header must genuinely lie outside the nearby quotation window.",
+      );
+      const context = supplied.responseContexts.find(
+        (item) => item.responseId === mention.responseId,
+      )!;
+      const text = context.excerpts.map((excerpt) => excerpt.text).join("");
+      assert.equal(text, isFirst ? firstText : secondText);
+      assert.ok(text.includes(ownHeader));
+      assert.ok(
+        !text.includes(otherHeader),
+        "A provider's governing terms cannot be borrowed from another response.",
+      );
+    }
+    return noWebsiteEvidence(prompt);
+  });
+  const result = await analyseRun(
+    { ...input, providers: ["chatgpt", "gemini", "claude"] },
+    sources,
+    [captured],
+    async () => ({ model, modelId: "mock-analysis" }),
+  );
+  assert.ok(reviewed);
+  assert.equal(result.claims.length, 2);
+  assert.ok(result.claims.every((claim) => claim.outcome === "Inconclusive"));
+  const extractionInstructions = model.doGenerateCalls[0].prompt
+    .filter((message) => message.role === "system")
+    .map((message) => message.content)
+    .join("\n");
+  assert.match(
+    extractionInstructions,
+    /answer's author checked, researched or verified prices on a date describes the answer, not the product/,
+  );
+  assert.match(
+    extractionInstructions,
+    /Preserve actual stated effective dates, offer validity periods and dated price assertions/,
+  );
+  assert.match(extractionInstructions, /separate tax-treatment fact/);
+  assert.doesNotMatch(
+    extractionInstructions,
+    /For every reviewed claim return regionalPricing/,
+  );
+});
+
+test("historical evidence rationales retain their original longer text", () => {
+  const reason =
+    "The captured product page establishes the provider assertion. "
+      .repeat(12)
+      .trim();
+  assert.ok(reason.length > 400 && reason.length <= 1000);
+  const result = verifyAnalysis(
+    {
+      ...raw,
+      claims: [
+        { ...rawClaim, evidence: [{ ...rawClaim.evidence[0], reason }] },
+      ],
+    },
+    input,
+    [response],
+    [snapshot],
+  );
+  assert.equal(result.claims[0].evidence[0].reason, reason);
+  assert.equal(result.claims[0].verdict, "Supports");
 });

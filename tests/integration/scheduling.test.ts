@@ -9,6 +9,7 @@ import {
   updateProject,
 } from "../../src/features/visibility/projects";
 import { createRun } from "../../src/features/visibility/repository";
+import { processNextRun } from "../../src/features/visibility/service";
 import {
   getProjectSchedule,
   processDueSchedules,
@@ -199,6 +200,143 @@ test("archival and empty defaults pause schedules and restoration never silently
       0,
     );
   }, []));
+
+test(
+  "archival skips queued scheduled runs while retaining manual, active and completed runs",
+  { skip: process.env.ISOLATED_INTEGRATION_TESTS !== "1" },
+  () =>
+    withProject(async (project) => {
+      const saved = await saveProjectSchedule(
+        project.id,
+        config,
+        new Date("2027-01-01T07:00:00Z"),
+      );
+      assert.equal(
+        await processDueSchedules(new Date("2027-01-01T08:00:00Z")),
+        1,
+      );
+      const scheduled = await db.visibilityRun.findFirstOrThrow({
+        where: { projectId: project.id, scheduleId: saved.id },
+      });
+      const input = {
+        projectId: project.id,
+        prompts: ["Describe Acme"],
+        providers: ["chatgpt"] as RunInput["providers"],
+      };
+      const manual = await createRun(input);
+      const active = await createRun(input);
+      const completed = await createRun(input);
+      await db.visibilityRun.update({
+        where: { id: active.id },
+        data: {
+          status: "running",
+          scheduleId: saved.id,
+          scheduledFor: new Date("2026-12-31T08:00:00Z"),
+        },
+      });
+      await db.visibilityRun.update({
+        where: { id: completed.id },
+        data: {
+          status: "completed",
+          scheduleId: saved.id,
+          scheduledFor: new Date("2026-12-30T08:00:00Z"),
+        },
+      });
+      await archiveProject(project.id, true);
+      const rows = await db.visibilityRun.findMany({
+        where: { projectId: project.id },
+      });
+      assert.equal(rows.length, 4);
+      const skipped = rows.find((row) => row.id === scheduled.id)!;
+      assert.equal(skipped.status, "failed");
+      assert.match(skipped.error ?? "", /skipped.*archived/i);
+      assert.equal(skipped.scheduleId, saved.id);
+      assert.equal(rows.find((row) => row.id === manual.id)?.status, "queued");
+      assert.equal(rows.find((row) => row.id === active.id)?.status, "running");
+      assert.equal(
+        rows.find((row) => row.id === completed.id)?.status,
+        "completed",
+      );
+      await archiveProject(project.id, false);
+      assert.equal((await getProjectSchedule(project.id))?.enabled, false);
+      assert.equal((await getProjectSchedule(project.id))?.nextRunAt, null);
+      assert.equal(
+        (
+          await db.visibilityRun.findUniqueOrThrow({
+            where: { id: scheduled.id },
+          })
+        ).status,
+        "failed",
+      );
+      assert.equal(
+        await processDueSchedules(new Date("2027-01-02T08:00:00Z")),
+        0,
+      );
+    }),
+);
+
+test(
+  "the worker skips legacy queued scheduled runs in archived projects without provider calls",
+  { skip: process.env.ISOLATED_INTEGRATION_TESTS !== "1" },
+  async (context) => {
+    const fetch = context.mock.method(globalThis, "fetch", async () => {
+      throw new Error("Provider networking is forbidden in this test.");
+    });
+    const originalKey = process.env.OPENAI_API_KEY;
+    const originalBatchMode = process.env.BATCH_MODE;
+    process.env.OPENAI_API_KEY = "test-archived-schedule";
+    process.env.BATCH_MODE = "off";
+    try {
+      // Both markers identify scheduled history, including records whose
+      // schedule relation was removed but scheduledFor remains available.
+      for (const marker of ["scheduledFor", "scheduleId"]) {
+        await withProject(async (project) => {
+          const schedule = await saveProjectSchedule(project.id, {
+            ...config,
+            enabled: false,
+          });
+          const queued = await createRun({
+            projectId: project.id,
+            prompts: ["Describe Acme"],
+            providers: ["chatgpt"],
+          });
+          await db.visibilityRun.update({
+            where: { id: queued.id },
+            data:
+              marker === "scheduledFor"
+                ? { scheduledFor: new Date("2027-01-01T08:00:00Z") }
+                : { scheduleId: schedule.id },
+          });
+          // Simulate a project archived before queued-run cancellation existed.
+          await db.visibilityProject.update({
+            where: { id: project.id },
+            data: { archivedAt: new Date() },
+          });
+          assert.equal(await processNextRun(), true);
+          const skipped = await db.visibilityRun.findUniqueOrThrow({
+            where: { id: queued.id },
+          });
+          assert.equal(skipped.status, "failed", marker);
+          assert.match(skipped.error ?? "", /skipped.*archived/i);
+          assert.equal(
+            await db.providerResult.count({ where: { runId: queued.id } }),
+            0,
+          );
+          assert.equal(
+            await db.analysisExecution.count({ where: { runId: queued.id } }),
+            0,
+          );
+        });
+      }
+      assert.equal(fetch.mock.callCount(), 0);
+    } finally {
+      if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = originalKey;
+      if (originalBatchMode === undefined) delete process.env.BATCH_MODE;
+      else process.env.BATCH_MODE = originalBatchMode;
+    }
+  },
+);
 
 test("malformed stored schedules are paused without blocking valid due schedules", () =>
   withProject(async (broken) => {

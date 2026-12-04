@@ -624,6 +624,125 @@ test("verified factual support can resolve a model's incomplete regional status 
   );
 });
 
+test("an independently supported Dutch price remains regionally verified when its source row contains an opinion and a separate VAT caveat", () => {
+  const row =
+    "| Northstar | Plus | €4,99 per maand | Goedkoopste betaalde keuze. |";
+  const source = `De website vermeldt niet of de getoonde prijzen inclusief btw zijn.\n${row}`;
+  const quote =
+    "Kies een abonnement. Nederland. Northstar Plus biedt extra functies. € 4,99 EUR/maand.";
+  const atomic: Claim = {
+    ...claim("Northstar Plus kost €4,99 per maand."),
+    mentions: [
+      {
+        provider: "claude",
+        responseId: "dutch-answer",
+        prompt: "Welke abonnementen zijn beschikbaar?",
+        quote: source,
+        citedUrl: brandUrl,
+      },
+    ],
+    evidence: [{ url: brandUrl, quote, verdict: "Supports", verified: true }],
+  };
+  const proposed: RegionalPricingProposal = {
+    status: "incomplete",
+    reason: "The source separately says that VAT inclusion is unspecified.",
+    evidence: [{ url: brandUrl, quote }],
+  };
+  const assessment = verifyRegionalPricing(
+    proposed,
+    atomic,
+    region,
+    [page(quote)],
+    brandUrl,
+    atomic.evidence,
+  );
+  assert.equal(assessment.status, "verified");
+  assert.equal(
+    getClaimRegionalPricing({ ...atomic, regionalPricing: assessment }, region)
+      .status,
+    "verified",
+  );
+  assert.equal(
+    atomic.mentions[0].quote,
+    source,
+    "The full provider context is retained.",
+  );
+  assert.equal(atomic.text, "Northstar Plus kost €4,99 per maand.");
+  assert.equal(atomic.outcome, "Confirmed");
+
+  const mixed: Claim = {
+    ...atomic,
+    text: row,
+    verdict: "Mixed",
+    outcome: "Conflicting",
+    evidence: atomic.evidence.map((item) => ({ ...item, verdict: "Mixed" })),
+  };
+  const unresolved = verifyRegionalPricing(
+    proposed,
+    mixed,
+    region,
+    [page(quote)],
+    brandUrl,
+    mixed.evidence,
+  );
+  assert.equal(
+    unresolved.status,
+    "incomplete",
+    "An amount match alone cannot approve a compound claim's pricing component.",
+  );
+  assert.equal(
+    getClaimRegionalPricing({ ...mixed, regionalPricing: unresolved }, region)
+      .status,
+    "incomplete",
+  );
+  assert.equal(
+    mixed.verdict,
+    "Mixed",
+    "Regional checks do not rewrite factual verdicts.",
+  );
+});
+
+test("an unresolved asserted tax qualifier cannot be dropped to verify a compound price", () => {
+  const quote = "Nederland. Northstar Plus kost € 4,99 EUR/maand.";
+  const qualified: Claim = {
+    ...claim("Northstar Plus kost €4,99 per maand, inclusief btw."),
+    verdict: "Nothing relevant",
+    outcome: "Inconclusive",
+    evidence: [
+      {
+        url: brandUrl,
+        quote,
+        verdict: "Nothing relevant",
+        verified: true,
+        reason:
+          "The captured amount matches, but the asserted VAT inclusion is not established.",
+      },
+    ],
+  };
+  const assessment = verifyRegionalPricing(
+    {
+      status: "incomplete",
+      reason: "The full assertion includes an unresolved tax qualifier.",
+      evidence: [{ url: brandUrl, quote }],
+    },
+    qualified,
+    region,
+    [page(quote)],
+    brandUrl,
+    qualified.evidence,
+  );
+  assert.equal(assessment.status, "incomplete");
+  assert.equal(
+    getClaimRegionalPricing(
+      { ...qualified, regionalPricing: assessment },
+      region,
+    ).status,
+    "incomplete",
+  );
+  assert.equal(qualified.outcome, "Inconclusive");
+  assert.match(qualified.text, /inclusief btw/);
+});
+
 test("different market evidence requires captured country context and preserves target or global passages", () => {
   const url = "https://example.com/is/subscriptions/";
   const quote = "Acme Pro costs €18.87 per month.";

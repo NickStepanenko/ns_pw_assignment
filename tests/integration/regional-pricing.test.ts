@@ -137,7 +137,14 @@ function pricingModel(text: string) {
             })),
             claims: request.suppliedData!.claims.map((claim) => ({
               sourceClaimId: claim.id,
-              evidence: [{ excerptId: excerpt!.id, verdict: "Supports" }],
+              unsupportedAspects: [],
+              evidence: [
+                {
+                  excerptId: excerpt!.id,
+                  verdict: "Supports",
+                  reason: "The captured passage states the asserted price.",
+                },
+              ],
               needsUpdateUrls: [],
               // Deliberately optimistic: the guard must reject a generic USD
               // quotation even when the model calls its regional scope verified.

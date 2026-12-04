@@ -25,6 +25,8 @@ const envKeys = [
   "PERPLEXITY_API_KEY",
   "BATCH_MODE",
   "BATCH_TIMEOUT_MS",
+  "PROVIDER_TIMEOUT_MS",
+  "CHATGPT_MODEL",
   "TEST_INPUT_USD_PER_MILLION",
   "TEST_OUTPUT_USD_PER_MILLION",
 ];
@@ -95,6 +97,135 @@ function openAIResponse(model: string) {
     usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
   };
 }
+
+test("provider requests allow five minutes by default and record their output budgets", async (context) => {
+  delete process.env.PROVIDER_TIMEOUT_MS;
+  const deadlines: number[] = [];
+  context.mock.method(AbortSignal, "timeout", (milliseconds: number) => {
+    deadlines.push(milliseconds);
+    return new AbortController().signal;
+  });
+  for (const provider of PROVIDERS) {
+    const model = new MockLanguageModelV4({ doGenerate: async () => result() });
+    const response = await executeProvider(provider, "Describe the products.", {
+      resolve: async () => ({ model }),
+    });
+    const limit = provider === "chatgpt" ? 16_000 : 4096;
+    assert.equal(model.doGenerateCalls[0].maxOutputTokens, limit);
+    assert.equal(response.status, "succeeded");
+    assert.deepEqual(response.completion, {
+      status: "complete",
+      finishReason: "stop",
+      rawFinishReason: "stop",
+      maxOutputTokens: limit,
+    });
+  }
+  assert.deepEqual(
+    deadlines,
+    PROVIDERS.map(() => 300_000),
+  );
+});
+
+test("an explicit provider timeout remains configurable", async (context) => {
+  process.env.PROVIDER_TIMEOUT_MS = "240000";
+  const deadlines: number[] = [];
+  context.mock.method(AbortSignal, "timeout", (milliseconds: number) => {
+    deadlines.push(milliseconds);
+    return new AbortController().signal;
+  });
+  await executeProvider("chatgpt", "Describe the products.", {
+    resolve: async () => ({
+      model: new MockLanguageModelV4({ doGenerate: async () => result() }),
+    }),
+  });
+  assert.deepEqual(deadlines, [240_000]);
+});
+
+test("OpenAI output-limit responses retain partial text and usage without being counted as successful answers", async (context) => {
+  process.env.OPENAI_API_KEY = "fixture-not-a-real-key";
+  process.env.CHATGPT_MODEL = "gpt-5-mini";
+  const partial = "The available plans include:\n- The first plan provides";
+  let requests = 0;
+  context.mock.method(
+    globalThis,
+    "fetch",
+    async (url: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      assert.equal(String(url), "https://api.openai.com/v1/responses");
+      const body = JSON.parse(String(init?.body)) as {
+        model: string;
+        max_output_tokens: number;
+      };
+      assert.equal(body.max_output_tokens, 16_000);
+      const payload = openAIResponse(body.model);
+      payload.status = "incomplete";
+      payload.output[0].status = "incomplete";
+      payload.output[0].content[0].text = partial;
+      return Response.json({
+        ...payload,
+        incomplete_details: { reason: "max_output_tokens" },
+        usage: {
+          input_tokens: 100,
+          output_tokens: 3757,
+          total_tokens: 3857,
+          output_tokens_details: { reasoning_tokens: 3200 },
+        },
+      });
+    },
+  );
+  const response = await executeProvider("chatgpt", "Compare the plans.");
+  assert.equal(requests, 1, "A partial answer must not cause a paid retry.");
+  assert.equal(response.status, "failed");
+  assert.equal(response.text, partial);
+  assert.equal(response.usage.outputTokens, 3757);
+  assert.equal(response.usage.reasoningTokens, 3200);
+  assert.equal(response.usage.textOutputTokens, 557);
+  assert.deepEqual(response.completion, {
+    status: "incomplete",
+    finishReason: "length",
+    rawFinishReason: "max_output_tokens",
+    maxOutputTokens: 16_000,
+  });
+  assert.match(response.error ?? "", /output limit/);
+  assert.match(response.error ?? "", /excluded from claim analysis/);
+});
+
+for (const reason of [
+  "content-filter",
+  "tool-calls",
+  "error",
+  "other",
+] as const)
+  test(`provider ${reason} completion preserves returned content but remains failed`, async () => {
+    const partial = "Some partial provider output.";
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => ({
+        ...result(partial),
+        finishReason: { unified: reason, raw: reason },
+      }),
+    });
+    const response = await executeProvider("claude", "Describe the plans.", {
+      resolve: async () => ({ model }),
+    });
+    assert.equal(model.doGenerateCalls.length, 1);
+    assert.equal(response.status, "failed");
+    assert.equal(response.text, partial);
+    assert.equal(response.usage.totalTokens, 30);
+    assert.equal(response.completion?.status, "incomplete");
+    assert.equal(response.completion?.finishReason, reason);
+    assert.ok(response.error);
+  });
+
+test("a normal completion without answer text is not a successful provider response", async () => {
+  const response = await executeProvider("chatgpt", "Describe the plans.", {
+    resolve: async () => ({
+      model: new MockLanguageModelV4({ doGenerate: async () => result("  ") }),
+    }),
+  });
+  assert.equal(response.status, "failed");
+  assert.equal(response.completion?.finishReason, "stop");
+  assert.match(response.error ?? "", /no final answer text/);
+});
 
 test("regional context reaches all direct provider requests without changing the saved prompt", async (context) => {
   process.env.OPENAI_API_KEY = "test-openai-key";
@@ -825,6 +956,81 @@ test("native batches retain successful requests when another batch request fails
     },
   ]);
   assert.doesNotMatch(responses[1].error ?? "", /private upstream detail/);
+});
+
+test("native batches apply the same completion guard and retain token-limited output", async () => {
+  process.env.OPENAI_API_KEY = "fixture-not-a-real-key";
+  process.env.BATCH_MODE = "auto";
+  let requestIds: string[] = [];
+  const partial = "The comparison stops midway through";
+  const batchProvider: Experimental_BatchProvider = {
+    specificationVersion: "v4",
+    provider: "fixture-incomplete-batch",
+    supportedUrls: {},
+    doStartBatch: async ({ requests }) => {
+      requestIds = requests.map((request) => request.id);
+      assert.ok(
+        requests.every(
+          (request) =>
+            request.type === "text" &&
+            request.options.maxOutputTokens === 16_000,
+        ),
+      );
+      return { batchId: "batch-incomplete", status: "completed", warnings: [] };
+    },
+    doGetBatchStatus: async () => ({ status: "completed" }),
+    doGetBatchResults: async () =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue({
+            type: "text",
+            id: requestIds[0],
+            status: "succeeded",
+            result: result(),
+          });
+          controller.enqueue({
+            type: "text",
+            id: requestIds[1],
+            status: "succeeded",
+            result: {
+              ...result(partial),
+              finishReason: { unified: "length", raw: "max_output_tokens" },
+            },
+          });
+          controller.close();
+        },
+      }),
+  };
+  const persisted: string[] = [];
+  const responses = await executeProviderPrompts(
+    "chatgpt",
+    ["Complete prompt", "Interrupted prompt"],
+    async (response) => {
+      persisted.push(response.id);
+    },
+    {
+      resolve: async () => ({
+        model: new MockLanguageModelV4(),
+        batchProvider,
+      }),
+    },
+  );
+  assert.deepEqual(
+    responses.map((response) => response.status),
+    ["succeeded", "failed"],
+  );
+  assert.equal(persisted.length, 2);
+  assert.equal(responses[0].completion?.status, "complete");
+  assert.equal(responses[1].text, partial);
+  assert.equal(responses[1].usage.totalTokens, 30);
+  assert.equal(responses[1].sources?.[0].id, "citation-1");
+  assert.deepEqual(responses[1].completion, {
+    status: "incomplete",
+    finishReason: "length",
+    rawFinishReason: "max_output_tokens",
+    maxOutputTokens: 16_000,
+  });
+  assert.match(responses[1].error ?? "", /output limit/);
 });
 
 test("unknown tokens and prices remain null rather than appearing as zero", () => {

@@ -34,12 +34,14 @@ import type {
   RunRegion,
   Verdict,
 } from "../types";
+import { PROVIDER_LABELS } from "../types";
 import styles from "@/app/page.module.css";
 import {
   formatDuration,
   formatNumber,
   ProviderTag,
   SafeLink,
+  StatusTag,
   sumKnown,
 } from "./presentation";
 
@@ -48,6 +50,7 @@ import { getProviderCoverage } from "../response-coverage";
 import { ResponseMarkdown } from "./response-markdown";
 import { ResponseSources } from "./response-sources";
 import { AnalysisExecutions } from "./analysis-executions";
+import { HelpPopover } from "./help-popover";
 import {
   detectBrandMentions,
   detectCompetitorMentions,
@@ -137,10 +140,17 @@ function ClaimDetails({
         )}
       </Flex>
       {regionalPricing.status === "verified" && (
-        <Tag color="success">Regional pricing verified</Tag>
+        <Tag color="success" style={{ alignSelf: "flex-start" }}>
+          Regional pricing verified
+        </Tag>
       )}
       <Space wrap>
         <Typography.Text strong>Your review</Typography.Text>
+        <HelpPopover label="Review help" title="Manual review">
+          Accurate sets this claim to 100%; inaccurate sets it to 0%. Provider
+          totals update after saving. Clear the checkbox to restore the
+          evidence-based score. Evidence verdicts stay unchanged.
+        </HelpPopover>
         <Checkbox
           checked={claim.override === "accurate"}
           disabled={saving}
@@ -164,11 +174,6 @@ function ClaimDetails({
         </Checkbox>
         {saving && <Spin size="small" aria-label="Saving claim review" />}
       </Space>
-      <Typography.Text type="secondary">
-        Your review changes the factual evidence score to 100% or 0%. Clear the
-        checkbox to restore the evidence-based score. Local pricing tags are
-        informational and do not change this score.
-      </Typography.Text>
       {claim.needsUpdateUrls.length > 0 && (
         <Alert
           type="warning"
@@ -201,6 +206,7 @@ function ClaimDetails({
             evidence.verdict,
             evidence.quote,
             evidence.verified,
+            evidence.reason,
           ]),
         ).map(([key, evidence]) => (
           <Flex
@@ -218,6 +224,11 @@ function ClaimDetails({
                 {evidence.verified ? "Verbatim quote verified" : "Unverified"}
               </Tag>
             </Flex>
+            {evidence.reason && (
+              <Typography.Paragraph style={{ margin: 0 }}>
+                {evidence.reason}
+              </Typography.Paragraph>
+            )}
             <blockquote className={styles.quote}>“{evidence.quote}”</blockquote>
             <SafeLink url={evidence.url} />
           </Flex>
@@ -331,9 +342,18 @@ export function RunResults({
       ),
   }));
   const active = run.status === "running" || run.status === "queued";
+  const analysisExecution =
+    run.analysisExecutions?.find(
+      (execution) => execution.id === run.selectedExecutionId,
+    ) ??
+    (!run.selectedExecutionId && !run.analysis
+      ? run.analysisExecutions?.[0]
+      : undefined);
+  const analysisUsage = run.analysis?.usage ?? analysisExecution?.usage;
+  const analysisCost = analysisUsage?.estimatedCost ?? null;
   const usage = [
     ...run.responses.map((response) => response.usage),
-    ...(run.analysis ? [run.analysis.usage] : []),
+    ...(analysisUsage ? [analysisUsage] : []),
   ];
   const totalTokens = sumKnown(usage.map((usage) => usage.totalTokens));
   const totalCost = sumKnown(usage.map((usage) => usage.estimatedCost));
@@ -386,11 +406,8 @@ export function RunResults({
       failed: responses.filter((response) => response.status === "failed")
         .length,
       expected: run.prompts.length,
-      score: assessment.status === "incomplete" ? null : (score?.score ?? null),
-      confirmed:
-        assessment.status === "incomplete"
-          ? null
-          : (score?.confirmedPercentage ?? null),
+      score: score?.score ?? null,
+      confirmed: score?.confirmedPercentage ?? null,
       mentions: score?.mentions ?? 0,
       claimStatus,
       coverageReason: [coverage.explanation, ...coverage.reasons]
@@ -415,14 +432,16 @@ export function RunResults({
       title: "Provider",
       key: "provider",
       render: (_, row) => (
-        <Space orientation="vertical" size={0}>
+        <Space size={0}>
           <ProviderTag provider={row.provider} />
           {row.regionalIncomplete && (
-            <Tooltip
-              title={`${row.regionalReason} Factual scores are unchanged.`}
+            <HelpPopover
+              warning
+              label={`${PROVIDER_LABELS[row.provider]}: Local price unverified`}
+              title="Local price unverified"
             >
-              <Tag color="warning">Local price unverified</Tag>
-            </Tooltip>
+              {row.regionalReason} Factual scores are unchanged.
+            </HelpPopover>
           )}
         </Space>
       ),
@@ -492,28 +511,34 @@ export function RunResults({
       ),
     },
     {
-      title: "Evidence score",
+      title: "Final score",
       key: "score",
-      render: (_, row) =>
-        row.score === null ? (
-          <Tooltip title={row.coverageReason || row.claimStatus}>
-            <Typography.Text type="secondary">Unavailable</Typography.Text>
-          </Tooltip>
-        ) : (
-          `${row.score.toFixed(1)}%`
-        ),
+      render: (_, row) => (
+        <Space orientation="vertical" size={0}>
+          <Typography.Text>
+            {row.score === null ? "0%" : `${row.score.toFixed(1)}%`}
+          </Typography.Text>
+          {row.score === null ? (
+            <Tooltip title={row.coverageReason || row.claimStatus}>
+              <Typography.Text type="secondary">
+                No evaluated claims
+              </Typography.Text>
+            </Tooltip>
+          ) : row.assessment.status === "incomplete" ? (
+            <Tooltip
+              title={`Based on evaluated claims only. ${row.coverageReason || row.claimStatus}`}
+            >
+              <Tag color="warning">Partial</Tag>
+            </Tooltip>
+          ) : null}
+        </Space>
+      ),
     },
     {
-      title: "Confirmed mentions",
+      title: "Accurate mentions",
       key: "confirmed",
       render: (_, row) =>
-        row.confirmed === null ? (
-          <Tooltip title={row.coverageReason || row.claimStatus}>
-            <Typography.Text type="secondary">Unavailable</Typography.Text>
-          </Tooltip>
-        ) : (
-          `${row.confirmed.toFixed(1)}% of ${row.mentions}`
-        ),
+        `${row.confirmed === null ? "0" : row.confirmed.toFixed(1)}% of ${row.mentions}`,
     },
   ];
 
@@ -534,7 +559,15 @@ export function RunResults({
       ) : (
         <>
           {run.analysis.summary && (
-            <Typography.Paragraph>{run.analysis.summary}</Typography.Paragraph>
+            <Typography.Paragraph
+              ellipsis={{
+                rows: 3,
+                expandable: "collapsible",
+                symbol: (expanded) => (expanded ? "Show less" : "Read more"),
+              }}
+            >
+              {run.analysis.summary}
+            </Typography.Paragraph>
           )}
           <Flex
             justify="space-between"
@@ -542,20 +575,21 @@ export function RunResults({
             wrap
             gap={token.marginSM}
           >
-            <Typography.Title level={4} style={{ margin: 0 }}>
-              Brand claims
-            </Typography.Title>
+            <Space wrap>
+              <Typography.Title level={4} style={{ margin: 0 }}>
+                Brand claims
+              </Typography.Title>
+              <HelpPopover label="How scoring works">
+                Scores use Supports 100%, Contradicts 60%, Mixed 30%, and
+                Nothing relevant 0%. Manual reviews replace claim scores with
+                100% or 0%. Provider totals are weighted by evaluated claim
+                mentions. Partial means coverage is incomplete; 0% with no
+                evaluated claims means no score yet. Local pricing tags do not
+                affect scores.
+              </HelpPopover>
+            </Space>
             <Tag>{claims.length} distinct claims</Tag>
           </Flex>
-          <Typography.Text type="secondary">
-            Scores use Supports 100%, Contradicts 60%, Mixed 30%, and Nothing
-            relevant 0%. Provider scores are weighted by claim mentions;
-            confirmed mentions are shown separately. Scores measure support in
-            captured evidence. Local pricing tags are informational and do not
-            affect factual scores. Provider totals remain unavailable when
-            analysis coverage is incomplete; accepted claims retain their
-            scores.
-          </Typography.Text>
           {claims.length === 0 ? (
             <Empty description="No verified claim mentions were extracted. Review the responses and run notices for extraction details." />
           ) : (
@@ -564,9 +598,17 @@ export function RunResults({
                 key: claim.id,
                 label: claim.text,
                 extra: (
-                  <Space wrap size="small">
-                    <Tag color={claim.override ? "processing" : "default"}>
-                      Evidence: {getClaimScore(claim)}%
+                  <Flex
+                    vertical
+                    align="flex-end"
+                    gap={token.marginXS}
+                    style={{ marginInlineStart: token.marginSM }}
+                  >
+                    <Tag
+                      color={claim.override ? "processing" : "default"}
+                      style={{ marginInlineEnd: 0 }}
+                    >
+                      Score: {getClaimScore(claim)}%
                     </Tag>
                     {getClaimRegionalPricing(claim, run.region).status ===
                       "incomplete" && (
@@ -576,15 +618,17 @@ export function RunResults({
                         <Tag
                           color="warning"
                           style={{
-                            whiteSpace: "normal",
-                            overflowWrap: "anywhere",
+                            marginInlineEnd: 0,
+                            width: "fit-content",
+                            whiteSpace: "nowrap",
+                            textAlign: "end",
                           }}
                         >
                           Local price unverified
                         </Tag>
                       </Tooltip>
                     )}
-                  </Space>
+                  </Flex>
                 ),
                 children: (
                   <ClaimDetails
@@ -639,7 +683,15 @@ export function RunResults({
                       {recommendation.title}
                     </Typography.Text>
                   </Space>
-                  <Typography.Paragraph style={{ margin: 0 }}>
+                  <Typography.Paragraph
+                    style={{ margin: 0 }}
+                    ellipsis={{
+                      rows: 3,
+                      expandable: "collapsible",
+                      symbol: (expanded) =>
+                        expanded ? "Show less" : "Read more",
+                    }}
+                  >
                     {recommendation.description}
                   </Typography.Paragraph>
                   <Space orientation="vertical" size={0}>
@@ -1138,11 +1190,17 @@ export function RunResults({
             />
           </Col>
         </Row>
-        <Typography.Text type="secondary">
-          Token and cost totals include the final analysis when available.
-          Missing usage or pricing is shown as unavailable. Estimates may
-          exclude provider search charges.
-        </Typography.Text>
+        <Space wrap>
+          <Typography.Text type="secondary">
+            Totals include the analysis shown below.
+          </Typography.Text>
+          <HelpPopover label="Usage details">
+            Totals combine provider responses with the selected analysis
+            execution once. Other analysis executions are listed in Analysis
+            history. Missing usage or pricing is shown as unavailable. Estimates
+            may exclude provider search charges.
+          </HelpPopover>
+        </Space>
         <Table<ProviderMetric>
           columns={columns}
           dataSource={providerMetrics}
@@ -1150,13 +1208,77 @@ export function RunResults({
           pagination={false}
           size="small"
           scroll={{ x: true }}
+          summary={() => (
+            <Table.Summary.Row>
+              <Table.Summary.Cell index={0} colSpan={2}>
+                <Space wrap size="small">
+                  <Typography.Text strong>Analysis</Typography.Text>
+                  {analysisExecution && (
+                    <StatusTag status={analysisExecution.status} />
+                  )}
+                  <HelpPopover label="Analysis usage details">
+                    <Flex vertical gap="small">
+                      <Typography.Text>
+                        Model:{" "}
+                        {run.analysis?.model ||
+                          analysisExecution?.model ||
+                          "Unavailable"}
+                      </Typography.Text>
+                      <Typography.Text>
+                        Execution time includes website fetching, claim
+                        extraction and evidence review. Tokens and cost cover
+                        recorded model requests for this execution.
+                      </Typography.Text>
+                      <Typography.Text type="secondary">
+                        Running or failed executions show only recorded usage;
+                        unreported usage is unavailable.
+                      </Typography.Text>
+                    </Flex>
+                  </HelpPopover>
+                </Space>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={2} className={styles.numeric}>
+                <Typography.Text style={{ whiteSpace: "nowrap" }}>
+                  {formatDuration(analysisExecution?.durationMs ?? null)}
+                </Typography.Text>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={3} className={styles.numeric}>
+                <Typography.Text style={{ whiteSpace: "nowrap" }}>
+                  {formatNumber(analysisUsage?.totalTokens ?? null)}
+                </Typography.Text>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={4} className={styles.numeric}>
+                <Tooltip
+                  title={
+                    analysisUsage?.costNote ||
+                    "Estimated from recorded analysis usage and available pricing."
+                  }
+                >
+                  <Typography.Text style={{ whiteSpace: "nowrap" }}>
+                    {analysisCost === null
+                      ? "Unavailable"
+                      : `$${analysisCost.toFixed(5)}`}
+                  </Typography.Text>
+                </Tooltip>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={5} colSpan={3}>
+                <Typography.Text type="secondary">—</Typography.Text>
+              </Table.Summary.Cell>
+            </Table.Summary.Row>
+          )}
         />
-        <Typography.Text type="secondary">
-          Provider execution times exclude the final ChatGPT analysis. Outcomes
-          and verdicts summarize the factual claims from each provider; hover
-          for the breakdown. Manual reviews change scores, not evidence
-          verdicts.
-        </Typography.Text>
+        <Space wrap>
+          <Typography.Text type="secondary">
+            Provider times exclude the final analysis.
+          </Typography.Text>
+          <HelpPopover label="Provider metrics">
+            Outcomes and verdicts summarize the factual claims from each
+            provider; hover for the breakdown. Final scores and accurate
+            mentions include your reviews. Accurate mentions count confirmed
+            claims unless you override them. Partial scores cover evaluated
+            claims only; evidence verdicts stay unchanged.
+          </HelpPopover>
+        </Space>
         <Tabs
           items={[
             { key: "findings", label: "Analysis & claims", children: findings },

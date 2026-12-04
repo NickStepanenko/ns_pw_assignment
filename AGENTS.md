@@ -9,55 +9,38 @@
 - Avoid circular dependencies.
 - Keep solutions simple and avoid premature abstractions.
 
-## Code consistency
-
-- Inspect existing implementations before writing new code.
-- Reuse existing utilities, types, hooks and components.
-- Do not introduce alternative patterns for solved problems.
-- Do not use any without explicit justification.
-- Validate external data at system boundaries.
-- Avoid unnecessary dependencies and code duplication.
-
-## UI and design
-
-- Use shared design tokens for colors, spacing and typography.
-- Reuse existing UI components before creating new ones.
-- Maintain consistent loading, error and empty states.
-- Do not introduce hardcoded colors or arbitrary spacing.
-- Maintain accessibility and responsive layouts.
-
 ## Quality assurance
 
-- Run lint, typecheck and tests after implementation.
 - Test core business logic and provider integrations.
 - Mock external AI providers in automated tests.
 - Never expose API keys to the frontend.
 
-## Development workflow
-
-- Review relevant existing code before making changes.
-- Prefer small, focused changes.
-- Do not refactor unrelated functionality.
-- Document significant architectural decisions.
-- Use Context7 when working with unfamiliar libraries or version-specific APIs.
-- Before implementing functionality, search the existing codebase for similar implementations and reuse established architectural patterns.
-
 ## Code quality enforcement
 
-- Run `npm run check` after completing an implementation.
+- Run `npm run check` and tests after completing an implementation.
 - Resolve all newly introduced linting and TypeScript errors.
 - Follow the configured Prettier formatting rules.
 - Follow Dependency Cruiser architectural constraints.
 - Investigate unused files, exports and dependencies reported by Knip.
-- Do not suppress quality checks to make an implementation pass.
 - Do not modify ESLint, TypeScript, Knip or Dependency Cruiser configurations merely to bypass existing restrictions.
+- Narrowly scoped false-positive exceptions are permitted, while hiding valid failures is prohibited.
 - Do not use eslint-disable, @ts-ignore or @ts-nocheck without explicit justification.
 - Do not delete code based solely on static analysis results without verifying its usage.
 - Report unresolved quality issues before completing a task.
 
 ## Implementation consistency
 
-- Inspect the existing codebase before implementing solutions.
+- Prefer small, focused changes.
+- Do not refactor unrelated functionality.
+- Document significant architectural decisions.
+- Use Context7 when working with unfamiliar libraries or version-specific APIs.
+- Before implementing functionality, search the existing codebase for similar implementations and reuse established architectural patterns.
+- Inspect existing implementations before writing new code.
+- Reuse existing utilities, types, hooks and components.
+- Do not introduce alternative patterns for solved problems.
+- Do not use any without explicit justification.
+- Validate external data at system boundaries.
+- Avoid unnecessary dependencies and code duplication.
 - Reuse established patterns, utilities and abstractions.
 - Do not create alternative implementations of existing features.
 - Avoid premature abstractions and unnecessary wrapper functions.
@@ -80,7 +63,7 @@
 
 ## Theme and styling
 
-- Use the centralized Ant Design ConfigProvider configuration.
+- Use Ant Design's default theme through ConfigProvider in `src/app/providers.tsx`.
 - Treat theme tokens as the single source of truth for styling.
 - Use Ant Design's theme.useToken() when accessing theme values inside custom components.
 - Prefer global and component-level theme tokens over CSS overrides.
@@ -137,7 +120,7 @@
 - Clearly distinguish mentions, citations and visibility.
 - Do not use decorative charts without analytical value.
 - Use tabular numerals for numerical statistics.
-- Never represent missing or unavailable data as zero.
+- Never represent missing or unavailable data as zero unless instructions provided.
 - Never present simulated data as real analysis results.
 
 ## Interaction states

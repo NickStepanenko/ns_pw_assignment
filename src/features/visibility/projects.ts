@@ -127,11 +127,24 @@ export async function archiveProject(id: string, archived: boolean) {
       data: { archivedAt: archived ? new Date() : null },
     });
     if (!changed.count) throw new RequestError("Project not found.", 404);
-    if (archived)
+    if (archived) {
       await tx.runSchedule.updateMany({
         where: { projectId: id },
         data: { enabled: false, nextRunAt: null },
       });
+      await tx.visibilityRun.updateMany({
+        where: {
+          projectId: id,
+          status: "queued",
+          OR: [{ scheduledFor: { not: null } }, { scheduleId: { not: null } }],
+        },
+        data: {
+          status: "failed",
+          error:
+            "Scheduled run skipped because the project was archived before execution started.",
+        },
+      });
+    }
     return project(
       await tx.visibilityProject.findUniqueOrThrow({
         where: { id },
