@@ -161,7 +161,7 @@ export async function getRun(
   const db = getPrisma();
   const row = await db.visibilityRun.findUnique({
     where: { id },
-    include: { responses: true, snapshots: true },
+    include: { responses: true },
   });
   if (!row) return null;
   const competitorBrands = competitorBrandsSchema.parse(
@@ -203,9 +203,7 @@ export async function getRun(
   const analysis = (
     execution ? execution.analysis : row.analysis
   ) as Analysis | null;
-  const snapshots = execution
-    ? (execution.snapshots as PageSnapshot[])
-    : row.snapshots.map((value) => value.data as PageSnapshot);
+  const snapshots = execution ? (execution.snapshots as PageSnapshot[]) : [];
   const hadExternalSnapshots = snapshots.some(
     (page) => !isBrandUrl(page.url, row.brandUrl),
   );

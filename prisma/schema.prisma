@@ -43,7 +43,6 @@ model VisibilityRun {
   createdAt                  DateTime            @default(now())
   updatedAt                  DateTime            @updatedAt
   responses                  ProviderResult[]
-  snapshots                  WebsiteSnapshot[]
   claims                     VisibilityClaim[]
   analysisExecutions         AnalysisExecution[]
 
@@ -114,18 +113,6 @@ model ProviderResult {
   mentions ClaimMention[]
 
   @@index([runId])
-}
-
-model WebsiteSnapshot {
-  id        String        @id @default(uuid())
-  runId     String
-  url       String
-  urlHash   String
-  data      Json
-  fetchedAt DateTime      @default(now())
-  run       VisibilityRun @relation(fields: [runId], references: [id], onDelete: Cascade)
-
-  @@unique([runId, urlHash])
 }
 
 model VisibilityClaim {

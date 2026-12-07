@@ -1,6 +1,6 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
-import { randomUUID, createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { getPrisma } from "../../src/lib/prisma";
 import { scopeResponse } from "../../src/features/visibility/evidence-scope";
@@ -12,6 +12,7 @@ import {
 } from "../../src/features/visibility/repository";
 import type {
   Analysis,
+  PageSnapshot,
   ProviderResponse,
   RunInput,
 } from "../../src/features/visibility/types";
@@ -36,6 +37,7 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
     },
   });
   try {
+    assert.deepEqual((await getRun(run.id))?.snapshots, []);
     const quote = "This is a factual statement. ".repeat(130);
     const response: ProviderResponse = {
       id: randomUUID(),
@@ -129,8 +131,7 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
         },
       ],
     };
-    await saveAnalysis(run.id, input, analysis);
-    const snapshot = {
+    const snapshot: PageSnapshot = {
       url: input.brandUrl,
       fetchedAt: new Date().toISOString(),
       status: "succeeded",
@@ -146,15 +147,42 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
       internalLinks: [],
       robots: [],
     };
-    await db.websiteSnapshot.create({
+    const execution = await db.analysisExecution.create({
       data: {
         runId: run.id,
-        url: input.brandUrl,
-        urlHash: createHash("sha256").update(input.brandUrl).digest("hex"),
-        data: toJson(snapshot),
+        status: "running",
+        startedAt: new Date(),
+        request: toJson(input),
+        usage: toJson(response.usage),
+        pageCount: 1,
+        successfulPageCount: 1,
       },
     });
+    assert.equal(
+      await saveAnalysis(run.id, input, analysis, {
+        executionId: execution.id,
+        snapshots: [snapshot],
+        completion: {
+          status: "completed",
+          runStatus: "partial",
+          completedAt: new Date(),
+          durationMs: 42,
+          analysisDurationMs: 1,
+          events: [],
+        },
+      }),
+      true,
+    );
     const result = await getRun(run.id);
+    assert.equal(result?.selectedExecutionId, execution.id);
+    assert.deepEqual(
+      (
+        await db.analysisExecution.findUniqueOrThrow({
+          where: { id: execution.id },
+        })
+      ).snapshots,
+      [snapshot],
+    );
     assert.equal(result?.responses.length, 2);
     const savedResponse = result?.responses.find(
       (item) => item.id === response.id,
@@ -207,12 +235,13 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
       ...response,
       citations: [input.brandUrl, externalUrl, `${input.brandUrl}/#duplicate`],
     });
-    await db.websiteSnapshot.create({
+    const storedSnapshots = [snapshot, { ...snapshot, url: externalUrl }];
+    await db.analysisExecution.update({
+      where: { id: execution.id },
       data: {
-        runId: run.id,
-        url: externalUrl,
-        urlHash: createHash("sha256").update(externalUrl).digest("hex"),
-        data: toJson({ ...snapshot, url: externalUrl }),
+        snapshots: toJson(storedSnapshots),
+        pageCount: 2,
+        successfulPageCount: 2,
       },
     });
     await db.visibilityClaim.update({
@@ -241,9 +270,13 @@ test("PostgreSQL persists responses, long evidence, snapshots, claims and overri
     assert.equal(scoped?.analysis?.claims[0].verdict, "Nothing relevant");
     assert.equal(scoped?.analysis?.summary, "");
     assert.match(scoped?.analysis?.error ?? "", /third-party evidence/);
-    assert.equal(
-      await db.websiteSnapshot.count({ where: { runId: run.id } }),
-      2,
+    assert.deepEqual(
+      (
+        await db.analysisExecution.findUniqueOrThrow({
+          where: { id: execution.id },
+        })
+      ).snapshots,
+      storedSnapshots,
     );
     const stored = await db.providerResult.findUniqueOrThrow({
       where: { id: response.id },

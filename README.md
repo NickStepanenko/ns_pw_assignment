@@ -40,6 +40,35 @@ descriptions are retained without automatically loading external assets.
 This is a local, single-user application. Add authentication and authorization before
 making the application available to other users or exposing it publicly.
 
+### Browse the database
+
+Keep the app running and open another terminal in the project directory:
+
+```bash
+npm run db:studio
+```
+
+Prisma Studio opens at http://localhost:5555. It reads `DATABASE_URL` from `.env`
+through `prisma.config.ts` and connects to the same PostgreSQL database as the app.
+Only PostgreSQL needs to be running; Studio and the app can run independently.
+If port 5555 is already in use, run `npm run db:studio -- --port 5556` instead.
+
+| Table               | What to inspect                                                                               |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `VisibilityProject` | Brand details, prompts, competitors, regional settings and archive status.                    |
+| `RunSchedule`       | Schedule settings, next run time and the last skip reason.                                    |
+| `VisibilityRun`     | Run status, saved input, provider timings and native batch job references.                    |
+| `ProviderResult`    | Original provider responses, sources, usage and detected brand/competitor mentions in `data`. |
+| `AnalysisExecution` | Analysis history, token usage, costs, timings, snapshots and step diagnostics.                |
+| `VisibilityClaim`   | Extracted claims, evidence and manual review overrides.                                       |
+| `ClaimMention`      | Claim occurrences, provider response IDs and original quotations.                             |
+| `WebsiteSnapshot`   | Captured website pages for the run; each analysis also retains its own snapshots.             |
+
+Use the table filters to find a project or run by its ID. Refresh the table to see
+new records as runs finish. Studio also allows editing and deleting records, so
+changes made there affect the app's database directly. Press `Ctrl+C` in the Studio
+terminal to close Studio without stopping the app.
+
 # App description and explanation of design decisions
 
 ## Projects
@@ -59,11 +88,11 @@ Users might archive a project - to avoid losing the data, I made a decision to n
 
 Users can set a scheduled run for a project using project-specific prompts saved in the project settings. The schedule might be paused and resumed at any time.
 
-Schedule settings allow users to set up the date of the run, timezone and AI providers.
+Schedule settings allow users to set up a daily, weekly or monthly frequency, the time of the run, timezone and AI providers.
 
 ### Run details
 
-Detailed description of the last run. Users can switch between different runs using the Run history select dropdown (runs are sorted by execution time in descending order). Saved runs preserve their settings, and historical analyses retain their own claims and captured evidence.
+Detailed description of the last run. Users can switch between different runs using the Run history select dropdown (runs are sorted by creation time, newest first). Saved runs preserve their settings, and historical analyses retain their own claims and captured evidence.
 
 The Run details area contains all the information: brand and website, regional context, competitor brands list, selected AI providers and models, and the list of prompts used for this run.
 
@@ -89,7 +118,7 @@ Each prompt will be executed together with system information about the preferre
 
 For each AI provider, the models chosen to keep costs down to avoid unnecessary resource allocation.
 
-Prompts will be executed simultaneously for each provider in independent queues for a faster response.
+AI providers run simultaneously in independent queues for a faster response. Ordinary prompt requests within each provider run sequentially.
 
 ### Step 2 - Fetching brand website data
 
@@ -99,13 +128,13 @@ To validate the claims extracted from the AI providers' output, the app fetches 
 
 In order to filter claims from any irrelevant data - opinions, suggestions, other brand claims, questions asked in the output - the app sends the AI provider outputs to an analysis model (in this example, I'm using the ChatGPT API as the analysis provider). Only factual claims will be extracted from AI provider outputs.
 
-Claim extraction requests will be sent for each prompt output sequentially to avoid possible context contamination. The trade-off here is simple as well - better traceability, execution pipeline stability and quality of output in exchange for increased token usage and increased cost.
+Claim extraction requests will be sent for each prompt output separately, with up to two requests running at the same time. Each request has independent response context. The trade-off here is simple as well - better traceability, execution pipeline stability and quality of output in exchange for increased token usage and increased cost.
 
 ### Step 4 - Final analysis
 
 For the final analysis, the app sends the fetched brand website and cited links data to the analysis model together with claims collected in the previous steps to check all the claims and detect any false claims, inconsistencies and information gaps on the client website.
 
-Because the claims list might be long, I've made a decision to send claims in batch requests, with 10 candidates per analysis request. Analysis execution order will be displayed in the UI together with detailed information about each run (token usage, cost, execution time, result).
+Because the claims list might be long, I've made a decision to send claims in batch requests, with up to 10 candidates per analysis request. Analysis execution order will be displayed in the UI together with detailed information about each run (token usage, cost, execution time, result).
 
 Successful responses and completed analysis batches remain available when another request fails.
 
@@ -115,7 +144,7 @@ The Results area provides extended information about the execution results. At t
 
 Below the run information, users can see a table with detailed information about each AI provider run - prompts completed, execution time, tokens spent for all requests, estimated costs in USD, outcome/verdict, final score and % of accurate mentions. Accurate mentions means confirmed or manually approved mentions divided by all evaluated claim mentions.
 
-Also, a "Local price unverified" warning sign with a popup will appear if there is any inconclusive information in the AI provider output regarding prices.
+Also, a "Local price unverified" warning sign with a popup will appear if the requested regional prices cannot be verified from the captured website evidence.
 
 The Final score is calculated separately for each AI provider:
 
@@ -181,6 +210,27 @@ Each execution is provided with a detailed description of the analysis made, cos
 
 Each step appears in the list below the execution information. For each step, users can check the timestamps, total execution time, tokens spent (provided with a detailed token usage description in a popup message), estimated cost and status of the analysis step.
 
+## Database
+
+The database stores data in the `jsonb` format in the following fields:
+
+- [AnalysisExecution] analysis - the result of each analysis execution.
+- [AnalysisExecution] events - recorded events during the analysis execution, containing data about the claim extraction process and final evidence review.
+- [AnalysisExecution] request - saved settings for each analysis execution, including the analysis version, brand, regional information, response IDs and internal-link setting.
+- [AnalysisExecution] snapshots - an array of captured brand website pages, including cited pages from the same origin.
+- [AnalysisExecution] usage - token usage and estimated cost for the analysis execution.
+- [ProviderResult] data - the AI provider response in the app's format, including the original answer text, source references, usage and detected mentions.
+- [VisibilityClaim] data - a claim analysis object with the information collected and processed during analysis.
+- [VisibilityProject] region - regional information for the specific project.
+- [VisibilityRun] analysis - the most recently published analysis result for the run; earlier results remain in their analysis execution records.
+- [VisibilityRun] input - saved settings for each run, including the brand, prompts, AI providers, competitors and regional information.
+- [VisibilityRun] providerDurations - execution time per AI provider.
+- [VisibilityRun] batchJobs - native batch job references, including the provider, route and job ID.
+
+The benefit of storing the original answer text and captured website data is having the ability to regenerate derived data for each run if we decide to change the data storage model. Old runs could be aligned with the new data format: missing entries could be generated from the saved data, and existing entries could be enriched with new data or regenerated. This would require a migration or reprocessing step and would be limited to the information we saved.
+
+Also, in some cases, such as token usage, it's convenient to store this information in a single JSONB field instead of creating multiple fields with numeric data. The app currently reads this information per execution, so it doesn't need separate indexes for these values. JSONB supports indexing, and we can revisit the structure and indexes when adding token usage and cost analytics across runs.
+
 ## Future improvements
 
 If I had one more week to work on the app, I would add the following:
@@ -237,23 +287,24 @@ your credentials and has provider charges.
 
 ### Google Cloud quota troubleshooting
 
-Google's current console calls `aiplatform.googleapis.com` **Agent Platform API**
-and `roles/aiplatform.user` **Agent Platform User**. Confirm the failed provider,
-model and location in the saved response before adjusting quotas.
+Gemini uses the `aiplatform.googleapis.com` service. Match this service ID if the
+console labels differ between Agent Platform and Vertex AI. Confirm the failed
+provider, model and location in the saved response before adjusting quotas.
 
 - For an HTTP 429 quota/rate-limit failure, open **IAM & Admin → Quotas & System
-  Limits**, select the application project, and filter by **Agent Platform API**,
-  the model and location. Request an increase for an adjustable limit that is zero
-  or insufficient. Some models use shared capacity instead of an adjustable quota;
-  for those, use the global endpoint where supported and retry later with smoother
+  Limits**, select the application project, and filter by the
+  `aiplatform.googleapis.com` service, model and location. Request an increase for
+  an adjustable limit that is zero or insufficient. Some models use shared capacity
+  instead of an adjustable quota; for those, use the global endpoint where supported and retry later with smoother
   request traffic. A missing quota-project setting is a different issue.
 - Claude now uses Anthropic directly, so Google Cloud Claude quotas do not apply.
   Check Anthropic billing and rate limits for direct Claude failures.
-- An impersonated service account normally uses its owning project for quota.
-  An absent `quota_project_id` in its credential file does not establish a quota
-  error. The installed Google Cloud CLI does not support adding a quota project to
-  impersonated ADC with `gcloud auth application-default set-quota-project`.
-  Keep the existing identity unless changing it intentionally.
+- A service account, including an impersonated one, normally uses its owning
+  project for quota unless a quota project is explicitly supplied. An absent
+  `quota_project_id` in its credential file does not establish a quota error.
+  Confirm the credential type, effective quota project and required permissions
+  before changing credentials; quota-project configuration is separate from
+  increasing model capacity.
 - The application preserves a general error for a rejected request, so older saved
   failures may not include the exact quota metric. Use the provider console to
   check the relevant model's limits; do not assume every 429 means a zero limit.
@@ -266,12 +317,21 @@ and [429 troubleshooting](https://docs.cloud.google.com/gemini-enterprise-agent-
 
 The project API validates brand name and website (maximum 400 characters). Run
 creation requires an active project, 1–10 nonempty prompts (maximum 6,000 characters
-each), and at least one provider. A worker atomically claims the queued run. Providers run concurrently; online
-requests within each provider are sequential and have independent prompt context.
-Each response is saved as it finishes, including individual failures.
+each), and at least one supported provider. Each worker processes queued runs one
+at a time and atomically claims a run before execution. Providers run concurrently;
+online requests within each provider are sequential and have independent prompt
+context. Each response is saved as it finishes, including individual failures.
+
+The worker checks for due schedules every 15 seconds, including while a provider
+request is running. The browser does not need to stay open. Archiving a project
+pauses its schedule and skips its queued scheduled runs, retaining those runs as
+failed records with an explanation. Work already running can finish. Restoring a
+project leaves its schedule paused until the user resumes it.
 
 `BATCH_MODE=auto` uses native batches for multiple prompts where the configured
 route supports them. OpenAI and Anthropic use their direct native batch APIs.
+`BATCH_MODE=off` uses ordinary requests for every provider. Single-prompt runs and
+Perplexity always use ordinary requests, including when batch mode is enabled.
 Gemini Vertex batches require an existing `VERTEX_BATCH_BUCKET`, region and storage
 permissions; without a bucket Gemini uses independent online requests. Batch job references are
 persisted before polling. Timeouts request cancellation and preserve available
@@ -279,6 +339,9 @@ completed outputs, without resubmitting online. Async batch turnaround can excee
 the default ten-minute polling limit; adjust `BATCH_TIMEOUT_MS` as appropriate.
 GCS batch input/output objects remain in your bucket; configure a retention/lifecycle
 policy appropriate for the research data.
+
+Native provider batches are separate from the final analysis, which groups up to
+ten claim candidates into each ordinary review request.
 
 A worker heartbeat detects interrupted runs; saved results remain visible and
 interrupted paid work is not automatically repeated. Inspect saved batch job IDs
@@ -319,8 +382,9 @@ and the provider console before manually retrying an interrupted batch.
   12 seconds/request and four redirects. JavaScript-only pages are not rendered.
   Fetch failures and truncation remain visible. Websites are not repeatedly fetched
   for each prompt in the same run.
-- ChatGPT first extracts factual claims independently from each successful provider
-  response, including uncited product, feature and pricing claims. Extraction focuses
+- The configured OpenAI analysis model (`ANALYSIS_MODEL`) first extracts claim
+  candidates independently from each successful provider response, including
+  uncited product, feature and pricing claims. Extraction focuses
   on the target brand and plausible related products; clearly unrelated competitors
   are excluded. Captured same-origin page URLs and titles provide naming context,
   without supplying page-body evidence. Uncertain product ownership is deferred to
@@ -334,7 +398,8 @@ and the provider console before manually retrying an interrupted batch.
   praise or suitability judgments.
 - The separate review pass independently checks each candidate ID for factual
   eligibility and target relevance, then compares it with captured brand pages.
-  Only explicitly approved factual assertions enter the claims list and scoring.
+  Only candidates classified as factual and relevant by the review model enter
+  the claims list and scoring. These classifications remain model judgments.
   Unqualified praise, recommendation frequency, subjective rankings and vague
   comparisons are excluded with reasons. Named awards, measured benchmark results
   and bounded price comparisons remain eligible when the response actually states
@@ -345,25 +410,27 @@ and the provider console before manually retrying an interrupted batch.
   inconclusive, including when its evidence-review entry is omitted. Eligibility
   establishes checkability, not truth. This uses one extraction call per response
   (at most two concurrently) plus review batches of at most ten candidates, with
-  at most two review requests running concurrently. All calls are included in
-  analysis usage. Each request has a 300-second timeout. If a batch fails, other
-  completed batches are retained; only its unreviewed candidates remain unscored.
+  at most two review requests running concurrently. Reported extraction and review
+  usage is included in analysis totals; unavailable usage remains unknown. Each
+  model call has a 300-second timeout and allows one SDK retry for retryable errors.
+  If a batch fails, other completed batches are retained; only its unreviewed
+  candidates remain unscored.
 - Extraction requests use a 16,000-token output budget and medium reasoning effort
   to separate independent facts and retain material conditions. This can use more
   reasoning tokens and time than low effort; actual usage remains recorded per step.
-  The budget includes both reasoning and structured output, so it is larger than
-  the provider answer being analysed. Extraction asks for concise criteria and
-  passage IDs rather than generated quotations. Length-limited results are never
-  treated as complete, even if they contain parseable JSON. Analysis diagnostics
+  The budget includes both reasoning and structured output. Extraction asks for
+  concise criteria and passage IDs rather than generated quotations. Length-limited
+  results are never treated as complete, even if they contain parseable JSON. Analysis diagnostics
   retain text-output and reasoning-token counts when the provider supplies them;
   both are already included in output-token totals and cost estimates.
 - Extraction is bounded to 24,000 characters and 40 claims per response. Evidence
   review covers up to 160 claims, shared fairly across responses. Limits and
   extraction failures are reported through per-response coverage; zero extracted
   claims does not establish that a failed or incomplete response has no claims.
-- ChatGPT returns a Zod-validated structured analysis. Website and model output are
-  treated as untrusted evidence. Every retained evidence quote must be a verbatim
-  substring of captured page text; every claim mention must be a verbatim substring
+- The configured OpenAI analysis model returns a Zod-validated structured analysis.
+  Website and model output are treated as untrusted evidence. Every retained
+  evidence quote must be a verbatim substring of captured page text; every claim
+  mention must be a verbatim substring
   of the identified provider response. Presentation-only Markdown and whitespace
   differences resolve back to an original substring; paraphrases are rejected.
   Invalid references are retained as diagnostics with their reason, URL, quote,
@@ -385,8 +452,9 @@ and the provider console before manually retrying an interrupted batch.
   at most six evidence passages per claim, and three recommendations per batch.
   These limits leave room for structured results within the 16,000-token output
   allowance; an actual output-limit stop still produces an incomplete batch.
-  Passages overlap at boundaries and share a 50,000-character budget, with unused
-  space from short pages redistributed to longer ones. Different assertion wording
+  Passages overlap at boundaries and share a 50,000-character budget, with a
+  12,000-character cap per page. Both limits include overlapping text. Unused space
+  from short pages is redistributed to longer ones. Different assertion wording
   retains independent evidence and provider-specific quantities, scope and
   qualifiers. Exact duplicate assertions are consolidated in code after review.
   Review also receives each involved provider answer's bounded original excerpts
@@ -476,12 +544,15 @@ Ant Design's default theme through `src/app/providers.tsx`. Route handlers conta
 request validation and transport concerns; application logic lives in the feature
 modules.
 
-Prisma models: `VisibilityProject`, `VisibilityRun`, `AnalysisExecution`,
-`ProviderResult`, `WebsiteSnapshot`, `VisibilityClaim`, and `ClaimMention`.
-The claim-mention table includes brand name, brand URL, cited URL,
-prompt, provider and quoted response text. Hash indexes accommodate long URLs and
-quotes. Snapshots and original provider outputs are JSON; claims and occurrences
-have independent rows so review overrides persist reliably. Analysis executions
+Prisma models: `VisibilityProject`, `RunSchedule`, `VisibilityRun`,
+`AnalysisExecution`, `ProviderResult`, `WebsiteSnapshot`, `VisibilityClaim`, and
+`ClaimMention`.
+Detected brand and competitor mentions are stored inside `ProviderResult.data`.
+`ClaimMention` stores extracted claim occurrences, including brand name, brand URL,
+cited URL, prompt, provider and quoted response text. Hashed URLs and claim
+fingerprints keep unique-index keys small; these are not PostgreSQL hash indexes.
+Snapshots and original provider outputs are JSON; claims and occurrences have
+independent rows so review overrides persist reliably. Analysis executions
 retain the request configuration, captured page data, result, usage, durations and
 per-step errors; historical claims and review overrides remain linked to their
 execution. Archiving changes project availability without deleting these records.
@@ -491,14 +562,31 @@ execution. Archiving changes project availability without deleting these records
 ```bash
 npm run check              # TypeScript, ESLint, Prettier, architecture, Knip
 npm test                   # provider, extraction, analysis and scoring tests; mocked AI
-npm run test:integration    # real local database; cleans up its own test rows
 npm run test:e2e            # Chromium UI tests; mocked API responses
 npm run build
 ```
 
 For browser tests install Chromium with `npx playwright install chromium`, or use
 an existing Chrome installation with `PLAYWRIGHT_CHANNEL=chrome npm run test:e2e`.
-The browser tests start an isolated Next.js server without the worker.
+The browser tests start or reuse a Next.js server on port 3100. The test command
+does not launch the worker.
+
+Integration tests require a separate disposable PostgreSQL database with no worker
+connected to it. Scheduler and recovery tests scan shared queues, so do not point
+them at the database used by the running app. Create the test database and set
+`TEST_DATABASE_URL` to its connection string, then run:
+
+```bash
+DATABASE_URL="${TEST_DATABASE_URL:?Set TEST_DATABASE_URL to a disposable database first}" npm run db:deploy
+DATABASE_URL="$TEST_DATABASE_URL" ISOLATED_INTEGRATION_TESTS=1 \
+  node --conditions=react-server --import tsx --test --test-concurrency=1 tests/integration/*.test.ts
+```
+
+The `DATABASE_URL` overrides above apply only to those commands. The direct test
+command adds `--test-concurrency=1` to avoid different test files processing each
+other's scheduled fixtures. Some integration cases are skipped unless
+`ISOLATED_INTEGRATION_TESTS=1` is set. Tests clean up their fixtures, but that does
+not make them safe to run against the app's database.
 
 Prisma's `effect` dependency is pinned to a patched 3.x release for
 [GHSA-7589-6fvf-x4pw](https://github.com/advisories/GHSA-7589-6fvf-x4pw).
